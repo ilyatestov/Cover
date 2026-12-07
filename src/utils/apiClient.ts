@@ -1,46 +1,29 @@
 import type {
+  AiArtDirectionResponse,
   AiComparisonVerdict,
+  AiConceptExpansionResponse,
+  AiHybridRecipeResponse,
   AiModerationResult,
-  HybridLayout,
+  CleanCoverResponse,
+  ConceptStyleId,
+  FreeImageGenerationResponse,
+  HealthResponse,
+  NeuralBlendMode,
+  NeuralBlendResponse,
+  NeuralTransferMode,
+  PhotoSizeOption,
   ProceduralStyle,
+  RefineCoverResponse,
+  RefineMode,
   ReleaseMetadata,
-  SafeBlendMode,
-  TypographyPlacement,
 } from '../types/cover';
 
-export interface AiArtDirectionResponse {
-  style: ProceduralStyle;
-  palette: [string, string, string, string];
-  moodLabel: string;
-  grain: number;
-  contrast: number;
-  complexity: number;
-  focalX: number;
-  focalY: number;
-  vignette: number;
-  svgOverlay: string;
-  svgBlendMode: 'screen' | 'overlay' | 'soft-light' | 'lighten' | 'multiply';
-  svgOpacity: number;
-  typographyPlacement: TypographyPlacement;
-  artDirectionNote: string;
-  externalPromptEn: string;
-  externalPromptRu: string;
-}
-
-export interface AiHybridRecipeResponse {
-  layout: HybridLayout;
-  blendMode: SafeBlendMode;
-  balance: number;
-  feather: number;
-  splitAngle: number;
-  portalSize: number;
-  grain: number;
-  contrast: number;
-  saturation: number;
-  vignette: number;
-  typographyPlacement: TypographyPlacement;
-  aiNote: string;
-}
+export type {
+  AiArtDirectionResponse,
+  AiHybridRecipeResponse,
+  FreeImageGenerationResponse,
+  HealthResponse,
+};
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const res = await fetch(url, {
@@ -53,6 +36,15 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
     throw new Error(data?.error || `Ошибка сервера (${res.status})`);
   }
   return data as T;
+}
+
+export async function fetchApiHealth(): Promise<HealthResponse> {
+  const res = await fetch('/api/health', { headers: { Accept: 'application/json' } });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data) {
+    throw new Error('Сервер недоступен.');
+  }
+  return data as HealthResponse;
 }
 
 export async function requestAiModeration(payload: {
@@ -72,23 +64,21 @@ export async function requestAiArtDirection(payload: {
   return postJson<AiArtDirectionResponse>('/api/generate-direction', payload);
 }
 
+export async function requestAiConceptExpansion(payload: {
+  prompt: string;
+  styles: ConceptStyleId[];
+  metadata: ReleaseMetadata;
+  referenceHint?: string;
+}): Promise<AiConceptExpansionResponse> {
+  return postJson<AiConceptExpansionResponse>('/api/expand-concepts', payload);
+}
+
 export async function requestAiHybridRecipe(payload: {
   images: Array<{ id: string; name: string; base64: string; mimeType: string }>;
   goal: string;
   metadata: ReleaseMetadata;
 }): Promise<AiHybridRecipeResponse> {
   return postJson<AiHybridRecipeResponse>('/api/hybrid-recipe', payload);
-}
-
-export interface FreeImageGenerationResponse {
-  dataUrl: string;
-  mimeType: string;
-  width: number;
-  height: number;
-  seed: number;
-  englishPrompt: string;
-  provider: string;
-  hasProviderBadge: boolean;
 }
 
 export class FreeImageRateLimitError extends Error {
@@ -113,6 +103,7 @@ export async function requestFreeImageGeneration(payload: {
   prompt: string;
   styleHint?: ProceduralStyle | null;
   seed?: number;
+  size?: PhotoSizeOption;
 }): Promise<FreeImageGenerationResponse> {
   const res = await fetch('/api/generate-image', {
     method: 'POST',
@@ -148,4 +139,151 @@ export async function requestAiCompareCovers(payload: {
   metadata: ReleaseMetadata;
 }): Promise<AiComparisonVerdict> {
   return postJson<AiComparisonVerdict>('/api/compare-covers', payload);
+}
+
+/**
+ * Optional external AI upscaler / Gemini detail-enhancement hook (/api/upscale).
+ * Returns null cleanly when unconfigured (HTTP 501).
+ */
+export async function requestExternalUpscale(payload: {
+  imageBase64: string;
+  mimeType: string;
+  targetSize: number;
+  mode?: 'auto' | 'external' | 'gemini-enhance';
+}): Promise<{ dataUrl: string; method: 'external-ai' | 'gemini-enhance'; provider?: string } | null> {
+  const res = await requestAiUpscaleDetailed(payload);
+  if (!res.ok) return null;
+  return { dataUrl: res.dataUrl, method: res.method, provider: res.provider };
+}
+
+export async function requestAiUpscaleDetailed(payload: {
+  imageBase64: string;
+  mimeType: string;
+  targetSize: number;
+  mode?: 'auto' | 'external' | 'gemini-enhance';
+}): Promise<
+  | { ok: true; dataUrl: string; method: 'external-ai' | 'gemini-enhance'; provider?: string }
+  | { ok: false; error: string; isNotConfigured: boolean }
+> {
+  try {
+    const res = await fetch('/api/upscale', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.status === 501) {
+      return {
+        ok: false,
+        error:
+          data?.error ||
+          'Внешний AI-апскейлер не настроен. Используйте локальный многошаговый апскейл.',
+        isNotConfigured: true,
+      };
+    }
+    if (!res.ok || typeof data?.dataUrl !== 'string') {
+      return {
+        ok: false,
+        error: data?.error || `AI-апскейл недоступен (${res.status}).`,
+        isNotConfigured: false,
+      };
+    }
+    const method: 'external-ai' | 'gemini-enhance' =
+      data.method === 'gemini-enhance' ? 'gemini-enhance' : 'external-ai';
+    return {
+      ok: true,
+      dataUrl: data.dataUrl,
+      method,
+      provider: typeof data.provider === 'string' ? data.provider : undefined,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Нет связи с сервером AI-апскейла. Используйте локальный многошаговый апскейл.',
+      isNotConfigured: false,
+    };
+  }
+}
+
+export class NeuralBlendError extends Error {
+  retryAfterSec: number;
+  fallbackToCanvas: boolean;
+  constructor(message: string, retryAfterSec = 0, fallbackToCanvas = true) {
+    super(message);
+    this.name = 'NeuralBlendError';
+    this.retryAfterSec = retryAfterSec;
+    this.fallbackToCanvas = fallbackToCanvas;
+  }
+}
+
+export async function requestNeuralBlend(payload: {
+  images: Array<{ id?: string; name?: string; base64: string; mimeType: string }>;
+  balance: number;
+  goal?: string;
+  mode: NeuralBlendMode;
+  transferMode?: NeuralTransferMode;
+}): Promise<NeuralBlendResponse> {
+  const res = await fetch('/api/blend-images', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({ error: 'Некорректный ответ сервера.' }));
+  if (!res.ok) {
+    throw new NeuralBlendError(
+      data?.error || `Ошибка нейрослияния (${res.status})`,
+      Number(data?.retryAfterSec) || 0,
+      data?.fallbackToCanvas !== false
+    );
+  }
+  return data as NeuralBlendResponse;
+}
+
+export async function requestCleanCover(payload: {
+  imageBase64: string;
+  mimeType: string;
+  instruction?: string;
+}): Promise<CleanCoverResponse> {
+  const res = await fetch('/api/clean-cover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({ error: 'Некорректный ответ сервера.' }));
+  if (!res.ok) {
+    const retry = Number(data?.retryAfterSec);
+    const suffix = Number.isFinite(retry) && retry > 0 ? ` (повтор через ~${retry} сек)` : '';
+    throw new Error(`${data?.error || `Ошибка очистки (${res.status})`}${suffix}`);
+  }
+  return data as CleanCoverResponse;
+}
+
+export async function requestRefineCover(
+  payload: {
+    imageBase64: string;
+    mimeType: string;
+    referenceBase64?: string;
+    referenceMimeType?: string;
+    maskBase64?: string;
+    instruction: string;
+    mode?: RefineMode;
+    strength?: number;
+    preserveComposition?: boolean;
+    keepNoText?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<RefineCoverResponse> {
+  const res = await fetch('/api/refine-cover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  const data = await res.json().catch(() => ({ error: 'Некорректный ответ сервера.' }));
+  if (!res.ok) {
+    const retry = Number(data?.retryAfterSec);
+    const suffix = Number.isFinite(retry) && retry > 0 ? ` (повтор через ~${retry} сек)` : '';
+    throw new Error(`${data?.error || `Ошибка доработки (${res.status})`}${suffix}`);
+  }
+  return data as RefineCoverResponse;
 }

@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { Check, Copy, Wand2 } from 'lucide-react';
-import type { ReleaseMetadata } from '../types/cover';
+import type { DistributorProfileId, ReleaseMetadata } from '../types/cover';
+import {
+  DISTRIBUTOR_PROFILES,
+  getDistributorProfile,
+} from '../../shared/rulesProfiles';
 import { RULEBOOK_SECTIONS } from '../data/seedCovers';
 import {
   detectSpacedTokenMismatch,
@@ -11,9 +15,11 @@ import {
 
 interface RulesViewProps {
   metadata: ReleaseMetadata;
+  onChangeMetadata?: (next: ReleaseMetadata) => void;
 }
 
-export function RulesView({ metadata }: RulesViewProps) {
+export function RulesView({ metadata, onChangeMetadata }: RulesViewProps) {
+  const activeProfile = getDistributorProfile(metadata.profileId);
   const [draft, setDraft] = useState(
     'S H A M O N X E x KIRA - «Ночной сигнал» (new single)'
   );
@@ -46,10 +52,70 @@ export function RulesView({ metadata }: RulesViewProps) {
           Правила и нормализатор текста
         </h1>
         <p className="text-[15px] text-[#536471] max-w-2xl leading-relaxed">
-          Полный свод требований дистрибуции к обложкам. Все пункты автоматически
-          учитываются во вкладках «Генератор», «Анализ», «Гибрид» и «Выбор».
+          Полный свод требований дистрибуции к обложкам. Пороги загружаются из
+          конфига профилей и автоматически применяются во всех вкладках.
         </p>
       </div>
+
+      {/* Active distributor profile switcher & threshold readout */}
+      <section className="bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg p-5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[#0F1419]">
+              Профиль дистрибьютора · {activeProfile.name}
+            </h2>
+            <p className="text-[13px] text-[#536471] mt-0.5">
+              {activeProfile.description}
+            </p>
+          </div>
+          {onChangeMetadata && (
+            <select
+              aria-label="Выбрать профиль правил дистрибьютора"
+              value={activeProfile.id}
+              onChange={(e) =>
+                onChangeMetadata({
+                  ...metadata,
+                  profileId: e.target.value as DistributorProfileId,
+                })
+              }
+              className="h-9 px-3 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md cursor-pointer shrink-0"
+            >
+              {DISTRIBUTOR_PROFILES.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-[#DFE3E8] text-[12px]">
+          <div>
+            <span className="text-[#536471] block">Мин. размер</span>
+            <span className="font-mono font-semibold tabular-nums text-[#0F1419]">
+              {activeProfile.technical.minSize}×{activeProfile.technical.minSize} px
+            </span>
+          </div>
+          <div>
+            <span className="text-[#536471] block">Альфа-канал</span>
+            <span className="font-medium text-[#0F1419]">
+              {activeProfile.technical.forbidAlpha ? 'Запрещён (RGB)' : 'Допустим'}
+            </span>
+          </div>
+          <div>
+            <span className="text-[#536471] block">Порог рамки / резкости</span>
+            <span className="font-mono font-semibold tabular-nums text-[#0F1419]">
+              {activeProfile.quality.borderScoreFail} / {activeProfile.quality.sharpnessScoreFail}
+            </span>
+          </div>
+          <div>
+            <span className="text-[#536471] block">QR / Разрядка</span>
+            <span className="font-medium text-[#0F1419]">
+              {activeProfile.quality.checkQrCodes ? 'jsQR' : 'Выкл.'} ·{' '}
+              {activeProfile.text.strictLetterSpacingZero ? '0 px' : 'Свободно'}
+            </span>
+          </div>
+        </div>
+      </section>
 
       {/* Real moderator rejection breakdown */}
       <section className="bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg p-6">

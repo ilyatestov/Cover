@@ -5,23 +5,34 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Dices,
   Download,
+  GitMerge,
   Grid,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
   Loader2,
+  Lock,
+  Redo2,
   RefreshCw,
+  Scale,
   Scissors,
+  Sparkles,
+  Square,
+  Undo2,
+  Unlock,
   Wand2,
 } from 'lucide-react';
 import type {
   ArtRecipe,
   CoverAsset,
   GenerationMode,
+  PhotoSizeOption,
   ProceduralStyle,
   PromptMotif,
   ReleaseMetadata,
-  TypographyPlacement,
+  UpscaleMetadata,
 } from '../types/cover';
 import { PROMPT_QUICK_IDEAS } from '../data/seedCovers';
 import {
@@ -31,9 +42,12 @@ import {
 } from '../utils/coverRules';
 import {
   downloadCanvasAsJpg,
+  downloadCanvasAsPng,
   formatBytes,
   renderProceduralCover,
+  svgToDataUrl,
 } from '../utils/canvasEngine';
+import { computeUpscaleSteps } from '../utils/upscaleEngine';
 import {
   FreeImageRateLimitError,
   requestAiArtDirection,
@@ -41,18 +55,55 @@ import {
 } from '../utils/apiClient';
 import { SafeImage } from './SafeImage';
 import { StreamingPreview } from './StreamingPreview';
+import { TypographyControls } from './TypographyControls';
+import {
+  SERIES_STRATEGY_OPTIONS,
+  buildSeriesRecipes,
+  crossoverRecipes,
+  type SeriesStrategy,
+} from '../utils/recipeMutations';
+import {
+  useHistoryState,
+  useScopedUndoRedoShortcuts,
+} from '../hooks/useHistoryState';
 
 interface GeneratorViewProps {
   metadata: ReleaseMetadata;
   covers: CoverAsset[];
+  launchRequest?: {
+    nonce: number;
+    prompt?: string;
+    recipe: Partial<ArtRecipe>;
+    autoVariations?: boolean;
+  } | null;
   onSaveGenerated: (params: {
     name: string;
     dataUrl: string;
     prompt: string;
     coverText: string;
     textFree: boolean;
-  }) => Promise<void>;
+    letterSpacingPx?: number;
+    upscaledFrom?: UpscaleMetadata | null;
+    sourceSize?: number;
+    parentIds?: string[];
+    seed?: number;
+    generationMode?: GenerationMode;
+    recipe?: ArtRecipe;
+    recipeSnapshot?: Partial<ArtRecipe>;
+  }) => Promise<string | void>;
+  onSendToCompare?: (ids: string[]) => void;
   onNotify: (message: string) => void;
+}
+
+interface BatchSeriesItem {
+  id: string;
+  seed: number;
+  styleLabel: string;
+  mode: GenerationMode;
+  prompt: string;
+  thumbUrl: string;
+  recipe: ArtRecipe;
+  selected: boolean;
 }
 
 interface GeneratedHistoryItem {
@@ -108,25 +159,32 @@ const MOTIF_OPTIONS: Array<{ id: PromptMotif; label: string }> = [
   { id: 'pyramid', label: 'Пирамида' },
 ];
 
-const PLACEMENT_OPTIONS: Array<{ id: TypographyPlacement; label: string }> = [
-  { id: 'none', label: 'Без текста' },
-  { id: 'bottom-left', label: 'Снизу слева' },
-  { id: 'bottom-center', label: 'Снизу центр' },
-  { id: 'top-left', label: 'Сверху слева' },
-  { id: 'center', label: 'По центру' },
-];
+const PHOTO_SIZE_OPTIONS: PhotoSizeOption[] = [768, 1024, 1280];
+const SERIES_COUNT_OPTIONS = [4, 6, 8] as const;
+
+const ALLOWED_DIRECT_RASTER_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 async function fetchDirectImageAsDataUrl(url: string): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('Некорректный URL изображения');
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'image.pollinations.ai') {
+    throw new Error('Недопустимый источник изображения');
+  }
+
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 20000);
   try {
-    const res = await fetch(url, { mode: 'cors', signal: controller.signal });
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (!res.ok || !ct.startsWith('image/')) {
+    const res = await fetch(parsed.toString(), { mode: 'cors', signal: controller.signal });
+    const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!res.ok || !ALLOWED_DIRECT_RASTER_MIMES.has(ct)) {
       throw new Error(`HTTP ${res.status}`);
     }
     const blob = await res.blob();
-    if (blob.size < 1500) throw new Error('Empty image');
+    if (blob.size < 1500 || blob.size > 18 * 1024 * 1024) throw new Error('Invalid image size');
     return await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result ?? ''));
@@ -141,20 +199,37 @@ async function fetchDirectImageAsDataUrl(url: string): Promise<string> {
 export function GeneratorView({
   metadata,
   covers,
+  launchRequest,
   onSaveGenerated,
+  onSendToCompare,
   onNotify,
 }: GeneratorViewProps) {
   const [prompt, setPrompt] = useState(PROMPT_QUICK_IDEAS[0].prompt);
   const [mode, setMode] = useState<GenerationMode>('photo');
+  const [photoSize, setPhotoSize] = useState<PhotoSizeOption>(1024);
+  const [seedLocked, setSeedLocked] = useState(false);
   const [seedCounter, setSeedCounter] = useState(1);
-  const [recipe, setRecipe] = useState<ArtRecipe>(() => ({
+  const recipeHistory = useHistoryState<ArtRecipe>(() => ({
     ...parsePromptToRecipe(PROMPT_QUICK_IDEAS[0].prompt, 'atmosphere', 1),
     baseImageId: covers[0]?.id ?? null,
     baseImageOpacity: 90,
     grain: 18,
     typographyPlacement: 'bottom-left',
+    textFont: 'Manrope',
+    textWeight: 700,
+    textBackdrop: 'scrim',
+    textTrackingEm: 0,
   }));
+  const recipe = recipeHistory.value;
+  const setRecipe = recipeHistory.set;
   const [history, setHistory] = useState<GeneratedHistoryItem[]>([]);
+  const [seriesCount, setSeriesCount] = useState<4 | 6 | 8>(4);
+  const [seriesStrategy, setSeriesStrategy] = useState<SeriesStrategy>('style-matrix');
+  const [seriesItems, setSeriesItems] = useState<BatchSeriesItem[]>([]);
+  const [isSeriesRunning, setIsSeriesRunning] = useState(false);
+  const [seriesStatus, setSeriesStatus] = useState('');
+  const [isBulkSaving, setIsBulkSaving] = useState(false);
+  const [exportFormat, setExportFormat] = useState<'jpeg' | 'png'>('jpeg');
   const [showGuides, setShowGuides] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string>('');
   const [isGenerating, setIsGenerating] = useState(false);
@@ -167,7 +242,17 @@ export function GeneratorView({
   const [copiedLang, setCopiedLang] = useState<'ru' | 'en' | null>(null);
   const [promptError, setPromptError] = useState<string | null>(null);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const seriesCancelRef = useRef(false);
+  useScopedUndoRedoShortcuts(
+    rootRef,
+    recipeHistory.undo,
+    recipeHistory.redo,
+    recipeHistory.canUndo,
+    recipeHistory.canRedo
+  );
+  const lastLaunchNonceRef = useRef<number | null>(launchRequest?.nonce ?? null);
   const pendingHistoryMetaRef = useRef<{
     prompt: string;
     mode: GenerationMode;
@@ -257,9 +342,116 @@ export function GeneratorView({
     };
   }, [recipe, metadata, baseCover?.src]);
 
+  const renderRecipeThumb = async (itemRecipe: ArtRecipe, dim = 280): Promise<string> => {
+    const c = document.createElement('canvas');
+    c.width = dim;
+    c.height = dim;
+    try {
+      const thumbBase = itemRecipe.baseImageId
+        ? covers.find((x) => x.id === itemRecipe.baseImageId)?.src ?? null
+        : null;
+      await renderProceduralCover(c, itemRecipe, metadata, thumbBase, dim);
+      return c.toDataURL('image/jpeg', 0.78);
+    } finally {
+      c.width = 0;
+      c.height = 0;
+    }
+  };
+
+  const runLocalVariationsAroundSeed = async (
+    baseSeed: number,
+    targetPrompt: string,
+    baseRecipe: ArtRecipe,
+    count = 4,
+    varyStyles = false
+  ) => {
+    const cleanPrompt = targetPrompt.trim() || prompt.trim() || PROMPT_QUICK_IDEAS[0].prompt;
+    setIsSeriesRunning(true);
+    seriesCancelRef.current = false;
+    setSeriesStatus(`Создаём ${count} вариантов…`);
+    const deltas = [-13, -5, 3, 11, 23, 37, 53, 71];
+    const stylesList = STYLE_OPTIONS.map((s) => s.id);
+    const startStyleIdx = Math.max(0, stylesList.indexOf(baseRecipe.style));
+    const built: BatchSeriesItem[] = [];
+
+    try {
+      for (let i = 0; i < count; i++) {
+        if (seriesCancelRef.current) break;
+        const variantSeed = Math.max(1, baseSeed + deltas[i % deltas.length] + Math.floor(i / deltas.length) * 97);
+        const variantStyle = varyStyles
+          ? stylesList[(startStyleIdx + i) % stylesList.length]
+          : baseRecipe.style;
+        const parsed = parsePromptToRecipe(cleanPrompt, variantStyle, variantSeed, baseRecipe, false);
+        const itemRecipe: ArtRecipe = {
+          ...parsed,
+          seed: variantSeed,
+          baseImageId: null,
+          generatedImageUrl: null,
+          hasProviderBadge: false,
+          typographyPlacement: baseRecipe.typographyPlacement,
+          includeArtist: baseRecipe.includeArtist,
+          includeTitle: baseRecipe.includeTitle,
+          textColor: baseRecipe.textColor,
+          textScale: baseRecipe.textScale,
+          textUppercase: baseRecipe.textUppercase,
+          textFont: baseRecipe.textFont,
+          textWeight: baseRecipe.textWeight,
+          textBackdrop: baseRecipe.textBackdrop,
+          textTrackingEm: baseRecipe.textTrackingEm,
+        };
+        const thumbUrl = await renderRecipeThumb(itemRecipe, 280);
+        const styleName =
+          STYLE_OPTIONS.find((s) => s.id === itemRecipe.style)?.label ?? itemRecipe.style;
+        built.push({
+          id: `ser-${Date.now()}-${i}-${variantSeed}`,
+          seed: variantSeed,
+          styleLabel: styleName,
+          mode: 'local',
+          prompt: cleanPrompt,
+          thumbUrl,
+          recipe: itemRecipe,
+          selected: true,
+        });
+        setSeriesItems([...built]);
+        setSeriesStatus(`Готово ${i + 1} из ${count}`);
+      }
+      if (built.length > 0 && !seriesCancelRef.current) {
+        onNotify(
+          varyStyles
+            ? `Создана серия из ${built.length} вариантов.`
+            : `Созданы ${built.length} вариации вокруг seed #${baseSeed}.`
+        );
+      }
+    } finally {
+      setIsSeriesRunning(false);
+      setSeriesStatus('');
+    }
+  };
+
+  // Restore saved recipe when opened from AnalyzerView or Sidebar
+  useEffect(() => {
+    if (!launchRequest || launchRequest.nonce === lastLaunchNonceRef.current) return;
+    lastLaunchNonceRef.current = launchRequest.nonce;
+    const nextPrompt = launchRequest.prompt?.trim() || prompt;
+    if (launchRequest.prompt) setPrompt(launchRequest.prompt);
+    const merged: ArtRecipe = {
+      ...recipe,
+      ...launchRequest.recipe,
+      seed: typeof launchRequest.recipe.seed === 'number' ? launchRequest.recipe.seed : recipe.seed,
+    };
+    setRecipe(merged);
+    setMode(merged.generatedImageUrl ? 'photo' : 'local');
+    if (launchRequest.autoVariations) {
+      setMode('local');
+      void runLocalVariationsAroundSeed(merged.seed, nextPrompt, merged, 4, false);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [launchRequest]);
+
   const runLocalGenerate = (
     customPrompt?: string,
-    forceStyle?: ProceduralStyle | null
+    forceStyle?: ProceduralStyle | null,
+    explicitSeed?: number
   ) => {
     const targetPrompt = (customPrompt ?? prompt).trim();
     if (!targetPrompt) {
@@ -268,22 +460,37 @@ export function GeneratorView({
     }
     setPromptError(null);
     setGenError(null);
-    const nextSeed = seedCounter + 1;
-    setSeedCounter(nextSeed);
-    const nextRecipe = parsePromptToRecipe(
-      targetPrompt,
-      forceStyle ?? null,
-      nextSeed,
-      recipe,
-      false
-    );
+    const nextCounter = seedCounter + 1;
+    setSeedCounter(nextCounter);
+    const targetSeed =
+      typeof explicitSeed === 'number'
+        ? Math.max(1, Math.round(explicitSeed))
+        : seedLocked
+        ? recipe.seed
+        : Math.max(1, recipe.seed + 37 + nextCounter * 7);
+    const nextRecipe = {
+      ...parsePromptToRecipe(
+        targetPrompt,
+        forceStyle ?? null,
+        targetSeed,
+        recipe,
+        false
+      ),
+      seed: targetSeed,
+      textFont: recipe.textFont,
+      textWeight: recipe.textWeight,
+      textBackdrop: recipe.textBackdrop,
+      textTrackingEm: recipe.textTrackingEm,
+    };
     pendingHistoryMetaRef.current = {
       prompt: targetPrompt,
       mode: 'local',
       label: nextRecipe.moodLabel,
     };
     setRecipe(nextRecipe);
-    onNotify(`Создан вариант «${nextRecipe.moodLabel}» по вашему промпту.`);
+    onNotify(
+      `Создан вариант «${nextRecipe.moodLabel}» (seed #${targetSeed}${seedLocked ? ', зафиксирован' : ''}).`
+    );
   };
 
   const runAiVectorGenerate = async (customPrompt?: string) => {
@@ -348,7 +555,7 @@ export function GeneratorView({
     }
   };
 
-  const runFreePhotoGenerate = async (customPrompt?: string) => {
+  const runFreePhotoGenerate = async (customPrompt?: string, explicitSeed?: number) => {
     const targetPrompt = (customPrompt ?? prompt).trim();
     if (!targetPrompt) {
       setPromptError('Введите описание того, что должно быть на обложке.');
@@ -357,25 +564,34 @@ export function GeneratorView({
     setPromptError(null);
     setGenError(null);
     setIsGenerating(true);
-    setGeneratingStatus('Генерируем изображение по промпту…');
+    setGeneratingStatus(`Генерируем фото ${photoSize}×${photoSize} px…`);
 
-    const nextSeed = Math.floor(Math.random() * 900_000) + 1000 + seedCounter;
+    const nextSeed =
+      typeof explicitSeed === 'number'
+        ? Math.max(1, Math.round(explicitSeed))
+        : seedLocked
+        ? recipe.seed
+        : Math.floor(Math.random() * 900_000) + 1000 + seedCounter;
     setSeedCounter((s) => s + 1);
 
     try {
       const res = await requestFreeImageGeneration({
         prompt: targetPrompt,
         seed: nextSeed,
+        size: photoSize,
       });
       const parsedMeta = parsePromptToRecipe(targetPrompt, null, nextSeed, recipe, false);
+      const actualDim = Math.min(res.width || photoSize, res.height || photoSize);
       pendingHistoryMetaRef.current = {
         prompt: targetPrompt,
         mode: 'photo',
-        label: 'Нейро-фото',
+        label: `Фото ${actualDim}px`,
       };
       setRecipe((prev) => ({
         ...parsedMeta,
+        seed: nextSeed,
         generatedImageUrl: res.dataUrl,
+        generatedSourceSize: actualDim,
         generatedProvider: res.provider,
         hasProviderBadge: res.hasProviderBadge,
         imageTrimPercent: 0,
@@ -392,11 +608,20 @@ export function GeneratorView({
         textColor: prev.textColor,
         textScale: prev.textScale,
         textUppercase: prev.textUppercase,
+        textFont: prev.textFont,
+        textWeight: prev.textWeight,
+        textBackdrop: prev.textBackdrop,
+        textTrackingEm: prev.textTrackingEm,
       }));
-      onNotify('Изображение сгенерировано по вашему промпту.');
+      if (res.fellBackTo768) {
+        onNotify(
+          `Провайдер не выдал ${res.requestedSize ?? photoSize}px — автоматически получено ${actualDim}×${actualDim} px (seed #${nextSeed}).`
+        );
+      } else {
+        onNotify(`Сгенерировано нейро-фото ${actualDim}×${actualDim} px (seed #${nextSeed}).`);
+      }
     } catch (err) {
       if (err instanceof FreeImageRateLimitError) {
-        // Try once directly from the user's own browser IP (independent rate limit)
         if (err.directUrl) {
           setGeneratingStatus('Пробуем прямой канал браузера…');
           try {
@@ -411,11 +636,13 @@ export function GeneratorView({
             pendingHistoryMetaRef.current = {
               prompt: targetPrompt,
               mode: 'photo',
-              label: 'Нейро-фото',
+              label: `Фото ${photoSize}px`,
             };
             setRecipe((prev) => ({
               ...parsedMeta,
+              seed: nextSeed,
               generatedImageUrl: directDataUrl,
+              generatedSourceSize: photoSize,
               generatedProvider: 'Pollinations (бесплатный)',
               hasProviderBadge: true,
               imageTrimPercent: 0,
@@ -432,8 +659,12 @@ export function GeneratorView({
               textColor: prev.textColor,
               textScale: prev.textScale,
               textUppercase: prev.textUppercase,
+              textFont: prev.textFont,
+              textWeight: prev.textWeight,
+              textBackdrop: prev.textBackdrop,
+              textTrackingEm: prev.textTrackingEm,
             }));
-            onNotify('Изображение сгенерировано по вашему промпту.');
+            onNotify(`Изображение сгенерировано через браузер (seed #${nextSeed}).`);
             return;
           } catch {
             // Fall through to honest rate-limit message below
@@ -449,6 +680,366 @@ export function GeneratorView({
     } finally {
       setIsGenerating(false);
       setGeneratingStatus('');
+    }
+  };
+
+  const handleSeedVariation = () => {
+    if (mode === 'local') {
+      void runLocalVariationsAroundSeed(recipe.seed, prompt, recipe, 4, false);
+    } else if (mode === 'photo') {
+      const delta = (Math.random() > 0.5 ? 1 : -1) * (1 + Math.floor(Math.random() * 12));
+      const nearSeed = Math.max(1, recipe.seed + delta);
+      void runFreePhotoGenerate(prompt, nearSeed);
+    } else {
+      void runAiVectorGenerate(prompt);
+    }
+  };
+
+  const sleepWithCancel = async (totalSec: number, labelPrefix: string) => {
+    for (let left = totalSec; left > 0; left--) {
+      if (seriesCancelRef.current) return false;
+      setSeriesStatus(`${labelPrefix} — пауза ${left}с (лимит Pollinations)…`);
+      setCooldownSec(left);
+      await new Promise((r) => window.setTimeout(r, 1000));
+    }
+    setCooldownSec(0);
+    return !seriesCancelRef.current;
+  };
+
+  const handleRunBatchSeries = async () => {
+    const targetPrompt = prompt.trim();
+    if (!targetPrompt) {
+      setPromptError('Введите описание будущей обложки для создания серии.');
+      return;
+    }
+    setPromptError(null);
+    setGenError(null);
+
+    if (mode === 'local') {
+      setIsSeriesRunning(true);
+      seriesCancelRef.current = false;
+      setSeriesItems([]);
+      const parsedBase: ArtRecipe = {
+        ...parsePromptToRecipe(targetPrompt, recipe.style, recipe.seed, recipe, false),
+        seed: recipe.seed,
+        style: recipe.style,
+        palette: [...recipe.palette] as [string, string, string, string],
+        motif: recipe.motif,
+        grain: recipe.grain,
+        contrast: recipe.contrast,
+        complexity: recipe.complexity,
+        focalX: recipe.focalX,
+        focalY: recipe.focalY,
+        vignette: recipe.vignette,
+        baseImageId: null,
+        generatedImageUrl: null,
+        hasProviderBadge: false,
+        svgOverlay: null,
+        typographyPlacement: recipe.typographyPlacement,
+        includeArtist: recipe.includeArtist,
+        includeTitle: recipe.includeTitle,
+        textColor: recipe.textColor,
+        textScale: recipe.textScale,
+        textUppercase: recipe.textUppercase,
+        textFont: recipe.textFont,
+        textWeight: recipe.textWeight,
+        textBackdrop: recipe.textBackdrop,
+        textTrackingEm: recipe.textTrackingEm,
+      };
+      const variants = buildSeriesRecipes(parsedBase, seriesCount, seriesStrategy, recipe.seed);
+      const strategyMeta = SERIES_STRATEGY_OPTIONS.find((s) => s.id === seriesStrategy);
+      const built: BatchSeriesItem[] = [];
+      try {
+        for (let i = 0; i < variants.length; i++) {
+          if (seriesCancelRef.current) break;
+          const itemRecipe = variants[i];
+          const thumbUrl = await renderRecipeThumb(itemRecipe, 280);
+          const styleName =
+            STYLE_OPTIONS.find((s) => s.id === itemRecipe.style)?.label ?? itemRecipe.style;
+          built.push({
+            id: `ser-${Date.now()}-${i}-${itemRecipe.seed}`,
+            seed: itemRecipe.seed,
+            styleLabel:
+              seriesStrategy === 'palette-shift' ? `${styleName} · тон ${i + 1}` : styleName,
+            mode: 'local',
+            prompt: targetPrompt,
+            thumbUrl,
+            recipe: itemRecipe,
+            selected: true,
+          });
+          setSeriesItems([...built]);
+          setSeriesStatus(`Готово ${i + 1} из ${variants.length}`);
+        }
+        if (built.length > 0 && !seriesCancelRef.current) {
+          onNotify(
+            `Создана серия (${strategyMeta?.label ?? seriesStrategy}): ${built.length} вариантов.`
+          );
+        }
+      } finally {
+        setIsSeriesRunning(false);
+        setSeriesStatus('');
+      }
+      return;
+    }
+
+    setIsSeriesRunning(true);
+    seriesCancelRef.current = false;
+    setSeriesItems([]);
+    const collected: BatchSeriesItem[] = [];
+
+    try {
+      for (let i = 0; i < seriesCount; i++) {
+        if (seriesCancelRef.current) break;
+        const itemSeed = Math.max(1, recipe.seed + (i + 1) * 19);
+
+        if (mode === 'ai-vector') {
+          setSeriesStatus(`ИИ арт-слой ${i + 1} из ${seriesCount}…`);
+          try {
+            const result = await requestAiArtDirection({
+              prompt: targetPrompt,
+              metadata,
+            });
+            const itemRecipe: ArtRecipe = {
+              ...recipe,
+              seed: itemSeed,
+              generatedImageUrl: null,
+              hasProviderBadge: false,
+              baseImageId: null,
+              style: result.style,
+              palette: result.palette,
+              moodLabel: result.moodLabel,
+              motif: 'auto',
+              grain: result.grain,
+              contrast: result.contrast,
+              complexity: result.complexity,
+              focalX: result.focalX,
+              focalY: result.focalY,
+              vignette: result.vignette,
+              svgOverlay: result.svgOverlay,
+              svgBlendMode: result.svgBlendMode,
+              svgOpacity: result.svgOpacity,
+              artDirectionNote: result.artDirectionNote,
+              externalPromptEn: result.externalPromptEn,
+              externalPromptRu: result.externalPromptRu,
+            };
+            const thumbUrl = await renderRecipeThumb(itemRecipe, 280);
+            collected.push({
+              id: `ser-vec-${Date.now()}-${i}`,
+              seed: itemSeed,
+              styleLabel: result.moodLabel,
+              mode: 'ai-vector',
+              prompt: targetPrompt,
+              thumbUrl,
+              recipe: itemRecipe,
+              selected: true,
+            });
+            setSeriesItems([...collected]);
+          } catch (err) {
+            setGenError(
+              err instanceof Error
+                ? `Серия остановлена на ${i + 1}/${seriesCount}: ${err.message}`
+                : 'Серия остановлена из-за ошибки ИИ.'
+            );
+            break;
+          }
+        } else {
+          // Photo mode: respect 45s Pollinations cooldown between items
+          if (i > 0) {
+            const ok = await sleepWithCancel(45, `Фото ${i + 1}/${seriesCount}`);
+            if (!ok) break;
+          }
+          setSeriesStatus(`Нейро-фото ${i + 1} из ${seriesCount} (${photoSize}px)…`);
+          try {
+            const res = await requestFreeImageGeneration({
+              prompt: targetPrompt,
+              seed: itemSeed,
+              size: photoSize,
+            });
+            const parsed = parsePromptToRecipe(targetPrompt, null, itemSeed, recipe, false);
+            const actualDim = Math.min(res.width || photoSize, res.height || photoSize);
+            const itemRecipe: ArtRecipe = {
+              ...parsed,
+              seed: itemSeed,
+              generatedImageUrl: res.dataUrl,
+              generatedSourceSize: actualDim,
+              generatedProvider: res.provider,
+              hasProviderBadge: res.hasProviderBadge,
+              baseImageId: null,
+              svgOverlay: null,
+              grain: 12,
+              vignette: 18,
+              contrast: 104,
+              moodLabel: `Фото ${actualDim}px`,
+              externalPromptEn: res.englishPrompt,
+              typographyPlacement: recipe.typographyPlacement,
+              includeArtist: recipe.includeArtist,
+              includeTitle: recipe.includeTitle,
+              textColor: recipe.textColor,
+              textScale: recipe.textScale,
+              textUppercase: recipe.textUppercase,
+              textFont: recipe.textFont,
+              textWeight: recipe.textWeight,
+              textBackdrop: recipe.textBackdrop,
+              textTrackingEm: recipe.textTrackingEm,
+            };
+            const thumbUrl = await renderRecipeThumb(itemRecipe, 280);
+            collected.push({
+              id: `ser-photo-${Date.now()}-${i}`,
+              seed: itemSeed,
+              styleLabel: `${actualDim}px`,
+              mode: 'photo',
+              prompt: targetPrompt,
+              thumbUrl,
+              recipe: itemRecipe,
+              selected: true,
+            });
+            setSeriesItems([...collected]);
+          } catch (err) {
+            if (err instanceof FreeImageRateLimitError && err.directUrl) {
+              try {
+                const directUrl = await fetchDirectImageAsDataUrl(err.directUrl);
+                const parsed = parsePromptToRecipe(targetPrompt, null, itemSeed, recipe, false);
+                const itemRecipe: ArtRecipe = {
+                  ...parsed,
+                  seed: itemSeed,
+                  generatedImageUrl: directUrl,
+                  generatedSourceSize: photoSize,
+                  generatedProvider: 'Pollinations (браузер)',
+                  hasProviderBadge: true,
+                  baseImageId: null,
+                  svgOverlay: null,
+                  grain: 12,
+                  vignette: 18,
+                  contrast: 104,
+                  moodLabel: `Фото ${photoSize}px`,
+                  typographyPlacement: recipe.typographyPlacement,
+                  includeArtist: recipe.includeArtist,
+                  includeTitle: recipe.includeTitle,
+                  textColor: recipe.textColor,
+                  textScale: recipe.textScale,
+                  textUppercase: recipe.textUppercase,
+                  textFont: recipe.textFont,
+                  textWeight: recipe.textWeight,
+                  textBackdrop: recipe.textBackdrop,
+                  textTrackingEm: recipe.textTrackingEm,
+                };
+                const thumbUrl = await renderRecipeThumb(itemRecipe, 280);
+                collected.push({
+                  id: `ser-photo-${Date.now()}-${i}`,
+                  seed: itemSeed,
+                  styleLabel: `${photoSize}px`,
+                  mode: 'photo',
+                  prompt: targetPrompt,
+                  thumbUrl,
+                  recipe: itemRecipe,
+                  selected: true,
+                });
+                setSeriesItems([...collected]);
+                continue;
+              } catch {
+                // fall through
+              }
+            }
+            if (err instanceof FreeImageRateLimitError) {
+              setCooldownSec(err.retryAfterSec);
+            }
+            setGenError(
+              err instanceof Error
+                ? `Серия остановлена на ${i + 1}/${seriesCount}: ${err.message}`
+                : 'Ошибка генерации серии.'
+            );
+            break;
+          }
+        }
+      }
+      if (seriesCancelRef.current) {
+        onNotify(`Серия остановлена — сохранено превью: ${collected.length}.`);
+      } else if (collected.length > 0) {
+        onNotify(`Серия готова: ${collected.length} вариантов.`);
+      }
+    } finally {
+      setIsSeriesRunning(false);
+      setSeriesStatus('');
+    }
+  };
+
+  const handleBulkSaveSeries = async (openCompareAfter: boolean) => {
+    const chosen = seriesItems.filter((item) => item.selected);
+    if (chosen.length === 0) return;
+    setIsBulkSaving(true);
+    const savedIds: string[] = [];
+    try {
+      const slug = (metadata.mainArtists || 'cover')
+        .split(',')[0]
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-zа-яё0-9]+/gi, '_');
+
+      for (let i = 0; i < chosen.length; i++) {
+        const item = chosen[i];
+        const offscreen = document.createElement('canvas');
+        await renderProceduralCover(offscreen, item.recipe, metadata, null, 1500);
+        const dataUrl = offscreen.toDataURL('image/jpeg', 0.92);
+        offscreen.width = 0;
+        offscreen.height = 0;
+
+        const isTextFree =
+          item.recipe.typographyPlacement === 'none' ||
+          (!item.recipe.includeArtist && !item.recipe.includeTitle) ||
+          !safeLines.combined;
+        const lines: string[] = [];
+        if (!isTextFree) {
+          if (item.recipe.includeArtist && safeLines.artistLine) lines.push(safeLines.artistLine);
+          if (item.recipe.includeTitle && safeLines.titleLine) lines.push(safeLines.titleLine);
+        }
+        const srcDim = item.recipe.generatedImageUrl
+          ? item.recipe.generatedSourceSize ?? 768
+          : undefined;
+        const upscaledFrom: UpscaleMetadata | null =
+          srcDim && srcDim < 1500
+            ? {
+                sourceWidth: srcDim,
+                sourceHeight: srcDim,
+                targetWidth: 1500,
+                targetHeight: 1500,
+                method: 'multi-step-unsharp',
+                steps: computeUpscaleSteps(srcDim, 1500).length,
+                unsharpAmount: 0.35,
+                grainAppliedAfter: item.recipe.grain > 0,
+              }
+            : null;
+        const trackingPx =
+          (item.recipe.textTrackingEm ?? 0) > 0.03
+            ? Math.round((item.recipe.textTrackingEm ?? 0) * 100) / 10
+            : 0;
+        const kind = item.recipe.generatedImageUrl ? 'ai' : item.recipe.style;
+        const name = `${slug}_${kind}_s${item.seed}.jpg`;
+        const createdId = await onSaveGenerated({
+          name,
+          dataUrl,
+          prompt: item.prompt,
+          coverText: lines.join('\n'),
+          textFree: isTextFree,
+          letterSpacingPx: trackingPx,
+          upscaledFrom,
+          sourceSize: srcDim,
+          seed: item.seed,
+          generationMode: item.mode,
+          recipe: { ...item.recipe },
+          recipeSnapshot: { ...item.recipe },
+        });
+        if (typeof createdId === 'string') savedIds.push(createdId);
+      }
+
+      if (openCompareAfter && onSendToCompare && savedIds.length > 0) {
+        onSendToCompare(savedIds);
+      } else {
+        onNotify(`Сохранено в медиатеку: ${chosen.length} вариантов.`);
+      }
+    } catch {
+      onNotify('Не удалось сохранить часть вариантов серии.');
+    } finally {
+      setIsBulkSaving(false);
     }
   };
 
@@ -492,14 +1083,59 @@ export function GeneratorView({
         .replace(/[^a-zа-яё0-9]+/gi, '_');
       const kind = recipe.generatedImageUrl ? 'ai' : recipe.style;
       const name = `${slug}_${kind}_${String(seedCounter).padStart(2, '0')}.jpg`;
+      const sourceDim = recipe.generatedImageUrl
+        ? recipe.generatedSourceSize ?? 768
+        : baseCover?.metrics
+        ? Math.min(baseCover.metrics.width, baseCover.metrics.height)
+        : null;
+      const upscaledFrom: UpscaleMetadata | null =
+        sourceDim && sourceDim < 1500
+          ? {
+              sourceWidth: sourceDim,
+              sourceHeight: sourceDim,
+              targetWidth: 1500,
+              targetHeight: 1500,
+              method: 'multi-step-unsharp',
+              steps: computeUpscaleSteps(sourceDim, 1500).length,
+              unsharpAmount: 0.35,
+              grainAppliedAfter: recipe.grain > 0,
+            }
+          : null;
+      const parentIds =
+        baseCover && !recipe.generatedImageUrl ? [baseCover.id] : undefined;
+      const trackingPx =
+        (recipe.textTrackingEm ?? 0) > 0.03
+          ? Math.round((recipe.textTrackingEm ?? 0) * 100) / 10
+          : 0;
       await onSaveGenerated({
         name,
         dataUrl,
         prompt: prompt.trim(),
         coverText: lines.join('\n'),
         textFree: isTextFree,
+        letterSpacingPx: trackingPx,
+        upscaledFrom,
+        sourceSize: sourceDim ?? undefined,
+        parentIds,
+        seed: recipe.seed,
+        generationMode: mode,
+        recipe: { ...recipe },
+        recipeSnapshot: {
+          style: recipe.style,
+          seed: recipe.seed,
+          palette: recipe.palette,
+          motif: recipe.motif,
+          grain: recipe.grain,
+          contrast: recipe.contrast,
+          vignette: recipe.vignette,
+          typographyPlacement: recipe.typographyPlacement,
+          textFont: recipe.textFont,
+          textWeight: recipe.textWeight,
+          textBackdrop: recipe.textBackdrop,
+          textTrackingEm: recipe.textTrackingEm,
+        },
       });
-      onNotify(`Обложка «${name}» сохранена в медиатеку.`);
+      onNotify(`Обложка «${name}» сохранена в медиатеку с рецептом (seed #${recipe.seed}).`);
     } catch {
       onNotify('Не удалось сохранить обложку в медиатеку.');
     } finally {
@@ -524,19 +1160,25 @@ export function GeneratorView({
       ]
         .filter(Boolean)
         .join('_');
-      const exported = await downloadCanvasAsJpg(
-        master,
-        baseName || 'sleeve_cover',
-        0.94
-      );
+      const exported =
+        exportFormat === 'png'
+          ? await downloadCanvasAsPng(master, baseName || 'sleeve_cover')
+          : await downloadCanvasAsJpg(master, baseName || 'sleeve_cover', 0.94);
+      const srcDim = recipe.generatedImageUrl
+        ? recipe.generatedSourceSize ?? 768
+        : null;
+      const upscaleSuffix =
+        srcDim && srcDim < 3000
+          ? ` · апскейл с ${srcDim}×${srcDim} px + unsharp mask`
+          : '';
       onNotify(
-        `Скачан мастер ${exported.width}×${exported.height} RGB JPG (${formatBytes(exported.sizeBytes)}).`
+        `Скачан мастер ${exported.width}×${exported.height} RGB ${exportFormat.toUpperCase()} (${formatBytes(exported.sizeBytes)}${upscaleSuffix}).`
       );
     } catch (err) {
       onNotify(
         err instanceof Error
           ? err.message
-          : 'Ошибка при экспорте 3000×3000 JPG.'
+          : 'Ошибка при экспорте 3000×3000.'
       );
     } finally {
       setIsExporting(false);
@@ -563,8 +1205,53 @@ export function GeneratorView({
     });
   };
 
+  const handleCrossoverSelected = async () => {
+    const picked = seriesItems.filter((x) => x.selected);
+    if (picked.length !== 2 || isSeriesRunning) return;
+    setIsSeriesRunning(true);
+    seriesCancelRef.current = false;
+    setSeriesStatus('Скрещивание рецептов…');
+    try {
+      const children = crossoverRecipes(picked[0].recipe, picked[1].recipe, 4);
+      const built: BatchSeriesItem[] = [];
+      for (let i = 0; i < children.length; i++) {
+        if (seriesCancelRef.current) break;
+        const child = children[i];
+        const thumbUrl = await renderRecipeThumb(child, 280);
+        const styleName =
+          STYLE_OPTIONS.find((s) => s.id === child.style)?.label ?? child.style;
+        const pctB = Math.round(((i + 1) / (children.length + 1)) * 100);
+        built.push({
+          id: `cross-${Date.now()}-${i}-${child.seed}`,
+          seed: child.seed,
+          styleLabel: `${styleName} · ${100 - pctB}/${pctB}`,
+          mode: 'local',
+          prompt: picked[0].prompt || prompt.trim(),
+          thumbUrl,
+          recipe: child,
+          selected: true,
+        });
+        setSeriesStatus(`Эволюция ${i + 1} из ${children.length}`);
+      }
+      if (built.length > 0) {
+        setSeriesItems(built);
+        setRecipe(built[1]?.recipe ?? built[0].recipe);
+        const noun =
+          built.length === 1
+            ? 'новая концепция'
+            : built.length >= 2 && built.length <= 4
+            ? 'новые концепции'
+            : 'новых концепций';
+        onNotify(`Скрещено 2 варианта → получено ${built.length} ${noun}.`);
+      }
+    } finally {
+      setIsSeriesRunning(false);
+      setSeriesStatus('');
+    }
+  };
+
   return (
-    <div className="max-w-[1160px] mx-auto space-y-6">
+    <div ref={rootRef} className="max-w-[1160px] mx-auto space-y-6">
       {/* Page Title */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
         <div>
@@ -575,8 +1262,39 @@ export function GeneratorView({
             Введите описание идеи, сгенерируйте обложку и скачайте готовый мастер 3000×3000 RGB JPG.
           </p>
         </div>
-        <div className="text-[12px] font-mono tabular-nums text-[#536471] whitespace-nowrap">
-          1:1 · 3000×3000 · sRGB · JPG
+        <div className="flex items-center gap-2.5 self-start sm:self-end">
+          <div
+            role="group"
+            aria-label="История изменений рецепта"
+            className="inline-flex items-center border border-[#DFE3E8] rounded-md bg-[#FFFFFF] overflow-hidden"
+          >
+            <button
+              type="button"
+              data-testid="gen-undo-btn"
+              onClick={recipeHistory.undo}
+              disabled={!recipeHistory.canUndo}
+              title="Отменить (Ctrl+Z)"
+              aria-label="Отменить изменение рецепта"
+              className="inline-flex items-center justify-center w-8 h-7 text-[#0F1419] hover:bg-[#F5F6F8] disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+            <span className="w-px h-4 bg-[#DFE3E8]" aria-hidden="true" />
+            <button
+              type="button"
+              data-testid="gen-redo-btn"
+              onClick={recipeHistory.redo}
+              disabled={!recipeHistory.canRedo}
+              title="Повторить (Ctrl+Shift+Z)"
+              aria-label="Повторить изменение рецепта"
+              className="inline-flex items-center justify-center w-8 h-7 text-[#0F1419] hover:bg-[#F5F6F8] disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Redo2 className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="text-[12px] font-mono tabular-nums text-[#536471] whitespace-nowrap">
+            1:1 · 3000×3000 · sRGB · JPG
+          </div>
         </div>
       </div>
 
@@ -700,6 +1418,159 @@ export function GeneratorView({
           </span>
         </div>
 
+        {/* Seed lock, photo resolution picker & batch series toolbar */}
+        <div className="pt-2.5 border-t border-[#DFE3E8] flex flex-wrap items-center justify-between gap-2.5 text-[12px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <label
+              htmlFor="generator-seed-input"
+              className="inline-flex items-center gap-1.5 text-[#536471]"
+            >
+              <span>Seed:</span>
+              <input
+                id="generator-seed-input"
+                type="number"
+                min={1}
+                max={99999999}
+                value={recipe.seed}
+                onChange={(e) => {
+                  const v = Math.max(1, Number(e.target.value) || 1);
+                  setRecipe((prev) => ({ ...prev, seed: v }));
+                }}
+                className="w-24 h-7 px-2 font-mono tabular-nums text-[12px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded"
+              />
+            </label>
+
+            <button
+              type="button"
+              aria-pressed={seedLocked}
+              data-testid="seed-lock-btn"
+              onClick={() => setSeedLocked((v) => !v)}
+              title={seedLocked ? 'Seed зафиксирован (повторяемый результат)' : 'Зафиксировать seed'}
+              className={`inline-flex items-center gap-1 h-7 px-2 rounded border text-[11px] font-medium cursor-pointer ${
+                seedLocked
+                  ? 'bg-[#0F1419] text-white border-[#0F1419]'
+                  : 'bg-[#FFFFFF] text-[#536471] border-[#DFE3E8] hover:text-[#0F1419]'
+              }`}
+            >
+              {seedLocked ? (
+                <Lock className="w-3 h-3" aria-hidden="true" />
+              ) : (
+                <Unlock className="w-3 h-3" aria-hidden="true" />
+              )}
+              <span>{seedLocked ? 'Зафиксирован' : 'Замок'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setRecipe((prev) => ({
+                  ...prev,
+                  seed: Math.floor(Math.random() * 900_000) + 1000,
+                }))
+              }
+              title="Случайный seed"
+              aria-label="Случайный seed"
+              className="inline-flex items-center justify-center w-7 h-7 rounded border border-[#DFE3E8] text-[#536471] hover:text-[#0F1419] hover:bg-[#F5F6F8] cursor-pointer"
+            >
+              <Dices className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSeedVariation}
+              disabled={isGenerating || isSeriesRunning || (mode === 'photo' && cooldownSec > 0)}
+              className="inline-flex items-center gap-1 h-7 px-2.5 rounded border border-[#DFE3E8] bg-[#F5F6F8] hover:bg-[#EFF1F4] disabled:opacity-50 text-[#0F1419] text-[11px] font-medium cursor-pointer whitespace-nowrap"
+            >
+              <Sparkles className="w-3 h-3" aria-hidden="true" />
+              <span>Вариации вокруг seed</span>
+            </button>
+
+            {mode === 'photo' && (
+              <div
+                role="group"
+                aria-label="Разрешение исходника нейро-фото"
+                className="inline-flex items-center gap-1 pl-2 border-l border-[#DFE3E8]"
+              >
+                <span className="text-[11px] text-[#536471] mr-0.5">Исходник:</span>
+                {PHOTO_SIZE_OPTIONS.map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    aria-pressed={photoSize === sz}
+                    onClick={() => setPhotoSize(sz)}
+                    className={`h-7 px-2 font-mono tabular-nums text-[11px] rounded border cursor-pointer ${
+                      photoSize === sz
+                        ? 'bg-[#0F1419] text-white border-[#0F1419]'
+                        : 'bg-[#FFFFFF] text-[#536471] border-[#DFE3E8] hover:text-[#0F1419]'
+                    }`}
+                  >
+                    {sz}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {mode === 'local' && (
+              <select
+                data-testid="series-strategy-select"
+                aria-label="Стратегия генерации серии"
+                value={seriesStrategy}
+                onChange={(e) => setSeriesStrategy(e.target.value as SeriesStrategy)}
+                disabled={isSeriesRunning}
+                title={
+                  SERIES_STRATEGY_OPTIONS.find((s) => s.id === seriesStrategy)?.hint
+                }
+                className="h-7 px-2 text-[11px] font-medium text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded cursor-pointer"
+              >
+                {SERIES_STRATEGY_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            <select
+              aria-label="Количество вариантов в серии"
+              value={seriesCount}
+              onChange={(e) => setSeriesCount(Number(e.target.value) as 4 | 6 | 8)}
+              disabled={isSeriesRunning}
+              className="h-7 px-2 text-[11px] font-mono tabular-nums text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded cursor-pointer"
+            >
+              {SERIES_COUNT_OPTIONS.map((n) => (
+                <option key={n} value={n}>
+                  {n} шт.
+                </option>
+              ))}
+            </select>
+
+            {isSeriesRunning ? (
+              <button
+                type="button"
+                onClick={() => {
+                  seriesCancelRef.current = true;
+                }}
+                className="inline-flex items-center gap-1.5 h-7 px-3 rounded bg-[#DC2626] text-white text-[11px] font-medium cursor-pointer whitespace-nowrap"
+              >
+                <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                <span>Отменить ({seriesStatus || '…'})</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="create-series-btn"
+                onClick={() => void handleRunBatchSeries()}
+                disabled={isGenerating || (mode === 'photo' && cooldownSec > 0)}
+                className="inline-flex items-center gap-1.5 h-7 px-3 rounded border border-[#0F1419] bg-[#FFFFFF] hover:bg-[#EFF1F4] disabled:opacity-50 text-[#0F1419] text-[11px] font-medium cursor-pointer whitespace-nowrap"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Создать серию</span>
+              </button>
+            )}
+          </div>
+        </div>
+
         {promptError && (
           <p role="alert" className="text-[12px] font-medium text-[#DC2626]">
             {promptError}
@@ -738,6 +1609,132 @@ export function GeneratorView({
           </div>
         )}
       </section>
+
+      {/* Batch Series Grid */}
+      {seriesItems.length > 0 && (
+        <section
+          data-testid="batch-series-grid"
+          aria-label="Серия сгенерированных вариантов"
+          className="bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg p-4 sm:p-5 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[14px] font-semibold text-[#0F1419]">
+                Серия вариантов ({seriesItems.length})
+              </h2>
+              <p className="text-[12px] text-[#536471]">
+                Отметьте удачные кадры, чтобы добавить их в медиатеку или сразу сравнить. Клик по превью открывает вариант на сцене.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const allSelected = seriesItems.every((x) => x.selected);
+                  setSeriesItems((prev) =>
+                    prev.map((x) => ({ ...x, selected: !allSelected }))
+                  );
+                }}
+                className="h-8 px-2.5 text-[12px] text-[#536471] hover:text-[#0F1419] border border-[#DFE3E8] rounded-md cursor-pointer"
+              >
+                {seriesItems.every((x) => x.selected) ? 'Снять все' : 'Выбрать все'}
+              </button>
+              <button
+                type="button"
+                data-testid="crossover-series-btn"
+                disabled={
+                  isSeriesRunning ||
+                  isBulkSaving ||
+                  seriesItems.filter((x) => x.selected).length !== 2
+                }
+                onClick={() => void handleCrossoverSelected()}
+                title="Выберите ровно 2 варианта, чтобы сгенерировать 4 промежуточных рецепта"
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 border border-[#DFE3E8] bg-[#F5F6F8] hover:bg-[#EFF1F4] disabled:opacity-45 text-[#0F1419] text-[12px] font-medium rounded-md cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <GitMerge className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Скрестить 2 (×4)</span>
+              </button>
+              <button
+                type="button"
+                disabled={isBulkSaving || !seriesItems.some((x) => x.selected)}
+                onClick={() => void handleBulkSaveSeries(false)}
+                className="inline-flex items-center gap-1.5 h-8 px-3 bg-[#0F1419] hover:bg-[#1F2937] disabled:opacity-50 text-white text-[12px] font-medium rounded-md cursor-pointer whitespace-nowrap"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  В медиатеку ({seriesItems.filter((x) => x.selected).length})
+                </span>
+              </button>
+              {onSendToCompare && (
+                <button
+                  type="button"
+                  disabled={isBulkSaving || seriesItems.filter((x) => x.selected).length < 2}
+                  onClick={() => void handleBulkSaveSeries(true)}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 text-white text-[12px] font-medium rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  <Scale className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>
+                    В сравнение ({seriesItems.filter((x) => x.selected).length})
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSeriesItems([])}
+                className="h-8 px-2 text-[12px] text-[#536471] hover:text-[#DC2626] cursor-pointer"
+              >
+                Скрыть
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            {seriesItems.map((item) => (
+              <div
+                key={item.id}
+                className={`rounded-md overflow-hidden border bg-[#F5F6F8] ${
+                  item.selected ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]/25' : 'border-[#DFE3E8]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setRecipe(item.recipe)}
+                  className="block w-full aspect-square bg-[#11151C] overflow-hidden cursor-pointer"
+                  aria-label={`Открыть вариант seed ${item.seed}`}
+                >
+                  <img
+                    src={item.thumbUrl}
+                    alt={`${item.styleLabel} seed ${item.seed}`}
+                    className="w-full h-full object-cover"
+                  />
+                </button>
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 text-[11px] cursor-pointer bg-[#FFFFFF]">
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={item.selected}
+                      onChange={(e) =>
+                        setSeriesItems((prev) =>
+                          prev.map((x) =>
+                            x.id === item.id ? { ...x, selected: e.target.checked } : x
+                          )
+                        )
+                      }
+                      className="accent-[#1D4ED8]"
+                    />
+                    <span className="font-medium text-[#0F1419] truncate">
+                      {item.styleLabel}
+                    </span>
+                  </span>
+                  <span className="font-mono tabular-nums text-[#536471] shrink-0">
+                    #{item.seed}
+                  </span>
+                </label>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* 2-COLUMN WORKSPACE (side-by-side already from md/lg so preview pane shows both!) */}
       <div className="grid grid-cols-1 md:grid-cols-[minmax(0,360px)_1fr] xl:grid-cols-[minmax(0,470px)_1fr] gap-6 xl:gap-8 items-start">
@@ -789,9 +1786,29 @@ export function GeneratorView({
                   <Download className="w-4 h-4" aria-hidden="true" />
                 )}
                 <span>
-                  {isExporting ? 'Рендер 3000px…' : 'Экспорт 3000×3000 JPG'}
+                  {isExporting
+                    ? 'Рендер 3000px…'
+                    : `Экспорт 3000×3000 ${exportFormat.toUpperCase()}`}
                 </span>
               </button>
+
+              <div className="inline-flex rounded-md border border-[#DFE3E8] overflow-hidden bg-[#FFFFFF]">
+                {(['jpeg', 'png'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    aria-pressed={exportFormat === fmt}
+                    onClick={() => setExportFormat(fmt)}
+                    className={`h-10 px-2 text-[11px] font-mono uppercase cursor-pointer ${
+                      exportFormat === fmt
+                        ? 'bg-[#EFF1F4] text-[#0F1419] font-semibold'
+                        : 'text-[#536471] hover:text-[#0F1419]'
+                    }`}
+                  >
+                    {fmt === 'jpeg' ? 'JPG' : 'PNG'}
+                  </button>
+                ))}
+              </div>
 
               <button
                 type="button"
@@ -825,6 +1842,36 @@ export function GeneratorView({
               правила дистрибуции запрещают чужие логотипы. Проверьте край и при необходимости
               подрежьте его ползунком «Кадрирование краёв» справа (обычно 6–8%).
             </p>
+          )}
+
+          {recipe.generatedImageUrl && (() => {
+            const srcDim = recipe.generatedSourceSize ?? 768;
+            const factor = 3000 / Math.max(1, srcDim);
+            return (
+              <p
+                className={`text-[12px] leading-relaxed ${
+                  factor > 2.01 ? 'text-[#B45309]' : 'text-[#536471]'
+                }`}
+              >
+                Исходник {srcDim}×{srcDim} px
+                {factor > 2.01 ? ` (увеличение ${factor.toFixed(1)}× до 3000 px — проверьте мелкие детали)` : ''} —
+                при экспорте выполняется многошаговый апскейл до 3000×3000 px с unsharp mask,
+                а плёночное зерно накладывается после увеличения.
+              </p>
+            );
+          })()}
+
+          {recipe.svgOverlay && svgToDataUrl(recipe.svgOverlay) && (
+            <div className="flex items-center gap-3 text-[12px] text-[#536471]">
+              <img
+                src={svgToDataUrl(recipe.svgOverlay)!}
+                alt="Векторный арт-слой"
+                className="w-10 h-10 rounded-[4px] border border-[#DFE3E8] bg-[#14171C] object-contain shrink-0"
+              />
+              <span className="leading-snug">
+                Векторный ИИ-слой очищен на сервере и отображается как безопасное изображение SVG.
+              </span>
+            </div>
           )}
 
           {recipe.artDirectionNote && (
@@ -998,128 +2045,28 @@ export function GeneratorView({
               <h2 className="text-[13px] font-semibold text-[#0F1419]">
                 Типографика по правилам
               </h2>
-              <span className="text-[11px] text-[#15803D]">
-                Без разрядки пробелами
+              <span className="text-[11px] text-[#536471] truncate">
+                {safeLines.artistLine || 'Артист'}
+                {safeLines.titleLine ? ` · ${safeLines.titleLine}` : ''}
               </span>
             </div>
 
-            <div className="flex flex-wrap gap-1 p-1 bg-[#F5F6F8] rounded-md">
-              {PLACEMENT_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() =>
-                    setRecipe((prev) => ({
-                      ...prev,
-                      typographyPlacement: opt.id,
-                    }))
-                  }
-                  className={`px-2.5 py-1.5 text-[12px] font-medium rounded-[4px] whitespace-nowrap cursor-pointer ${
-                    recipe.typographyPlacement === opt.id
-                      ? 'bg-[#FFFFFF] text-[#0F1419] shadow-xs'
-                      : 'text-[#536471] hover:text-[#0F1419]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            {recipe.typographyPlacement !== 'none' && (
-              <div className="space-y-3 pt-1">
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[13px]">
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={recipe.includeArtist}
-                      onChange={(e) =>
-                        setRecipe((prev) => ({
-                          ...prev,
-                          includeArtist: e.target.checked,
-                        }))
-                      }
-                      className="rounded border-[#DFE3E8]"
-                    />
-                    <span>Артист ({safeLines.artistLine || '—'})</span>
-                  </label>
-
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={recipe.includeTitle}
-                      onChange={(e) =>
-                        setRecipe((prev) => ({
-                          ...prev,
-                          includeTitle: e.target.checked,
-                        }))
-                      }
-                      className="rounded border-[#DFE3E8]"
-                    />
-                    <span>Название ({safeLines.titleLine || '—'})</span>
-                  </label>
-
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={recipe.textUppercase}
-                      onChange={(e) =>
-                        setRecipe((prev) => ({
-                          ...prev,
-                          textUppercase: e.target.checked,
-                        }))
-                      }
-                      className="rounded border-[#DFE3E8]"
-                    />
-                    <span>Прописные</span>
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
-                  <div className="flex items-center gap-1 p-1 bg-[#F5F6F8] rounded-md">
-                    {(['auto', 'light', 'dark'] as const).map((tone) => (
-                      <button
-                        key={tone}
-                        type="button"
-                        onClick={() =>
-                          setRecipe((prev) => ({ ...prev, textColor: tone }))
-                        }
-                        className={`flex-1 py-1 text-[12px] font-medium rounded-[4px] whitespace-nowrap cursor-pointer ${
-                          recipe.textColor === tone
-                            ? 'bg-[#FFFFFF] text-[#0F1419] shadow-xs'
-                            : 'text-[#536471] hover:text-[#0F1419]'
-                        }`}
-                      >
-                        {tone === 'auto'
-                          ? 'Авто'
-                          : tone === 'light'
-                          ? 'Светлый'
-                          : 'Тёмный'}
-                      </button>
-                    ))}
-                  </div>
-
-                  <label className="block space-y-1">
-                    <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                      <span>Кегль</span>
-                      <span className="font-mono">{recipe.textScale}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={70}
-                      max={135}
-                      value={recipe.textScale}
-                      onChange={(e) =>
-                        setRecipe((prev) => ({
-                          ...prev,
-                          textScale: Number(e.target.value),
-                        }))
-                      }
-                      className="w-full"
-                    />
-                  </label>
-                </div>
-              </div>
-            )}
+            <TypographyControls
+              idPrefix="gen"
+              value={{
+                typographyPlacement: recipe.typographyPlacement,
+                includeArtist: recipe.includeArtist,
+                includeTitle: recipe.includeTitle,
+                textColor: recipe.textColor,
+                textScale: recipe.textScale,
+                textUppercase: recipe.textUppercase,
+                textFont: recipe.textFont,
+                textWeight: recipe.textWeight,
+                textBackdrop: recipe.textBackdrop,
+                textTrackingEm: recipe.textTrackingEm,
+              }}
+              onChange={(patch) => setRecipe((prev) => ({ ...prev, ...patch }))}
+            />
           </div>
 
           {/* Style, Motif & Palette (for Instant Art / AI Vector modes) */}

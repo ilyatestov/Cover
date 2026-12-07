@@ -1,6 +1,8 @@
 import type {
   ArtRecipe,
   CoverAsset,
+  CoverTextStatus,
+  DistributorProfileId,
   FeatPrefix,
   ModerationReport,
   ProceduralStyle,
@@ -10,8 +12,15 @@ import type {
   RuleCheckItem,
   TechnicalMetrics,
 } from '../types/cover';
+import {
+  DEFAULT_PROFILE_ID,
+  DISTRIBUTOR_PROFILES,
+  getDistributorProfile,
+} from '../../shared/rulesProfiles';
 
-export const MIN_COVER_SIZE = 3000;
+export { DEFAULT_PROFILE_ID, DISTRIBUTOR_PROFILES, getDistributorProfile };
+
+export const MIN_COVER_SIZE = getDistributorProfile().technical.minSize;
 export const ALLOWED_FEAT_PREFIXES: readonly FeatPrefix[] = ['Feat', 'feat', 'feat.', 'ft'];
 
 /** Symbols forbidden on covers (X is handled contextually so names like SHAMONXE pass). */
@@ -63,11 +72,11 @@ function normalizeSpaces(str: string): string {
 }
 
 /**
- * Removes all spaces and dots/middots to compare character sequences like
- * "S H A M O N X E" against "SHAMONXE".
+ * Removes all spaces (including Unicode thin/hair/NBSP) and dots/middots to compare
+ * character sequences like "S H A M O N X E" against "SHAMONXE".
  */
 function compactLetters(str: string): string {
-  return str.replace(/[\s.·•_]+/g, '').toLocaleLowerCase('ru-RU');
+  return str.replace(/[\s\u00A0\u2000-\u200B\u202F\u205F\u3000.·•_]+/g, '').toLocaleLowerCase('ru-RU');
 }
 
 /**
@@ -81,25 +90,32 @@ export function detectSpacedTokenMismatch(
   const cleanExpected = normalizeSpaces(expectedToken);
   if (!cleanExpected || cleanExpected.length < 3) return null;
 
+  // Reject hidden Unicode hair/thin/zero-width spacing inside an otherwise matching word
+  const hasThinSpace = /[\u2000-\u200B\u202F\u205F]/.test(coverText);
+
   // Exact contiguous token match already present -> no spacing mismatch for this token.
   const escapedExact = cleanExpected.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const exactRe = new RegExp(`(^|[^\\p{L}\\p{N}])${escapedExact}(?=$|[^\\p{L}\\p{N}])`, 'iu');
-  if (exactRe.test(coverText)) {
+  if (!hasThinSpace && exactRe.test(coverText)) {
     return null;
   }
 
-  // Build regex allowing horizontal spaces or dots between every character of expectedToken.
+  // Build regex allowing horizontal spaces, Unicode spacing chars, or dots between characters.
   const chars = Array.from(cleanExpected.replace(/\s+/g, ''));
   if (chars.length < 3) return null;
   const spacedPattern = chars
     .map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('[\\s.·•_]{0,3}');
+    .join('[\\s\\u00A0\\u2000-\\u200B\\u202F\\u205F\\u3000.·•_]{0,3}');
   const spacedRe = new RegExp(spacedPattern, 'iu');
   const match = coverText.match(spacedRe);
 
   if (match) {
     const matchedRaw = match[0].trim();
-    if (normalizeSpaces(matchedRaw).toLocaleLowerCase('ru-RU') !== cleanExpected.toLocaleLowerCase('ru-RU')) {
+    const containsExoticSpace = /[\u2000-\u200B\u202F\u205F\u00A0]/.test(matchedRaw);
+    if (
+      containsExoticSpace ||
+      normalizeSpaces(matchedRaw).toLocaleLowerCase('ru-RU') !== cleanExpected.toLocaleLowerCase('ru-RU')
+    ) {
       return {
         onCover: matchedRaw,
         inForm: cleanExpected,
@@ -318,21 +334,51 @@ export function sanitizeCoverText(
   return { sanitized: text, changes };
 }
 
+const SIDE_LABELS_RU: Record<'top' | 'bottom' | 'left' | 'right', string> = {
+  top: 'верх',
+  bottom: 'низ',
+  left: 'лево',
+  right: 'право',
+};
+
 /**
- * Evaluates a single CoverAsset against all distributor moderation rules.
+ * Resolves explicit tri-state cover text status while remaining backward-compatible
+ * with legacy saved assets that only set `textFree` and `coverText`.
+ */
+export function resolveCoverTextStatus(
+  cover: Pick<CoverAsset, 'textStatus' | 'textFree' | 'coverText'>
+): CoverTextStatus {
+  if (
+    cover.textStatus === 'unknown' ||
+    cover.textStatus === 'has-text' ||
+    cover.textStatus === 'no-text'
+  ) {
+    return cover.textStatus;
+  }
+  if (cover.coverText.trim().length > 0) return 'has-text';
+  if (cover.textFree) return 'no-text';
+  return 'unknown';
+}
+
+/**
+ * Evaluates a single CoverAsset deterministically against a distributor profile from rules.json.
+ * Technical parameters, binary ICC/CMYK color profile, alpha channel, borders, Laplacian sharpness,
+ * QR-codes, and cover text are verified purely locally without LLM; Gemini is scoped only to fuzzy visual content checks.
  */
 export function evaluateCoverModeration(
   cover: CoverAsset,
-  metadata: ReleaseMetadata
+  metadata: ReleaseMetadata,
+  profileIdOverride?: DistributorProfileId
 ): ModerationReport {
+  const profile = getDistributorProfile(profileIdOverride ?? metadata.profileId);
   const items: RuleCheckItem[] = [];
   const m: TechnicalMetrics | null = cover.metrics;
   const ai = cover.aiAudit;
 
-  // --- 1. TECHNICAL REQUIREMENTS ---
+  // --- 1. TECHNICAL REQUIREMENTS (deterministic local) ---
   if (m) {
     const ratioDiff = Math.abs(m.aspectRatio - 1);
-    const isSquare = ratioDiff <= 0.015;
+    const isSquare = ratioDiff <= profile.technical.maxAspectDiff;
     items.push({
       id: 'tech-ratio',
       category: 'technical',
@@ -343,52 +389,131 @@ export function evaluateCoverModeration(
       detail: isSquare
         ? 'Изображение квадратное и соответствует формату витрин.'
         : 'Обложка не квадратная — используйте автообрезку 1:1 при экспорте.',
-      fixAction: isSquare ? undefined : 'Обрезать до 1:1 при экспорте',
+      fixAction: isSquare ? undefined : 'Обрезать до 1:1',
     });
 
-    const isHighRes = m.width >= MIN_COVER_SIZE && m.height >= MIN_COVER_SIZE;
-    const isMidRes = m.width >= 1000 && m.height >= 1000;
+    const minSz = profile.technical.minSize;
+    const warnSz = profile.technical.warnSize;
+    const isHighRes = m.width >= minSz && m.height >= minSz;
+    const isMidRes = m.width >= warnSz && m.height >= warnSz;
+
+    const nativeW =
+      cover.resolutionInfo?.nativeWidth ??
+      cover.upscaledFrom?.sourceWidth ??
+      cover.sourceSize ??
+      m.width;
+    const nativeH =
+      cover.resolutionInfo?.nativeHeight ??
+      cover.upscaledFrom?.sourceHeight ??
+      cover.sourceSize ??
+      m.height;
+    const nativeMin = Math.min(nativeW, nativeH);
+    const currentMin = Math.min(m.width, m.height);
+    const upscaleMethod =
+      cover.resolutionInfo?.upscaleMethod ?? cover.upscaledFrom?.method ?? null;
+    const computedFactor =
+      nativeMin > 0 && currentMin > nativeMin ? currentMin / nativeMin : 1;
+    const upscaleFactor = Math.max(
+      computedFactor,
+      cover.resolutionInfo?.upscaleFactor ?? 1
+    );
+    const isHeavyLocalUpscale =
+      isHighRes &&
+      upscaleFactor > 2.01 &&
+      upscaleMethod !== 'external-ai' &&
+      upscaleMethod !== 'gemini-enhance';
+    const isAiUpscaled =
+      upscaleFactor > 1.05 &&
+      (upscaleMethod === 'external-ai' || upscaleMethod === 'gemini-enhance');
+
+    const upscaleNote = cover.upscaledFrom
+      ? ` (апскейл ${cover.upscaledFrom.sourceWidth}×${cover.upscaledFrom.sourceHeight} → ${cover.upscaledFrom.targetWidth}×${cover.upscaledFrom.targetHeight})`
+      : '';
     items.push({
       id: 'tech-size',
       category: 'technical',
-      title: 'Размер от 3000×3000 px',
-      status: isHighRes ? 'pass' : isMidRes ? 'warn' : 'fail',
-      actual: `${m.width}×${m.height} px`,
-      expected: 'от 3000×3000 px',
-      detail: isHighRes
-        ? 'Разрешение соответствует требованиям дистрибуции.'
-        : 'Исходник меньше 3000×3000 px. Экспорт в студии автоматически соберёт мастер 3000×3000 px (убедитесь, что нет замыливания).',
-      fixAction: isHighRes ? undefined : 'Экспортировать 3000×3000 JPG',
+      title: `Размер от ${minSz}×${minSz} px`,
+      status: isHeavyLocalUpscale
+        ? 'warn'
+        : isHighRes
+        ? 'pass'
+        : isMidRes
+        ? 'warn'
+        : 'fail',
+      actual: isHeavyLocalUpscale
+        ? `${m.width}×${m.height} px (исх. ${nativeMin}px, ${upscaleFactor.toFixed(1)}×)`
+        : isAiUpscaled
+        ? `${m.width}×${m.height} px (AI ${upscaleFactor.toFixed(1)}×)`
+        : `${m.width}×${m.height} px`,
+      expected: `от ${minSz}×${minSz} px (натив)`,
+      detail: isHeavyLocalUpscale
+        ? `Файл формально ${m.width}×${m.height} px, но получен локальной интерполяцией с ${nativeMin} px (увеличение ${upscaleFactor.toFixed(1)}×). Это не нативная детализация — используйте более крупный исходник или AI Upscale.`
+        : isAiUpscaled
+        ? `Разрешение соответствует профилю «${profile.name}»${upscaleNote}, применена ${
+            upscaleMethod === 'external-ai' ? 'внешняя AI-дорисовка' : 'ИИ-детализация Gemini'
+          }.`
+        : isHighRes
+        ? `Разрешение соответствует требованиям профиля «${profile.name}»${upscaleNote}.`
+        : `Исходник меньше ${minSz}×${minSz} px. Запустите «Апскейл до ${minSz}px» или «AI Upscale» перед отправкой.`,
+      fixAction: isHighRes ? undefined : `Апскейл до ${minSz}×${minSz}`,
     });
 
+    const normMime = (m.mimeType || cover.mimeType || '').toLowerCase();
     const isJpg =
-      m.mimeType === 'image/jpeg' ||
-      m.mimeType === 'image/jpg' ||
+      profile.technical.allowedMimeTypes.includes(normMime) ||
       /\.jpe?g$/i.test(cover.name);
     items.push({
       id: 'tech-format',
       category: 'technical',
       title: 'Формат файла JPG',
       status: isJpg ? 'pass' : 'warn',
-      actual: (m.mimeType || cover.mimeType || 'неизвестно').replace('image/', '').toUpperCase(),
+      actual: (normMime || 'неизвестно').replace('image/', '').replace('jpeg', 'jpg').toUpperCase(),
       expected: 'JPG (JPEG)',
       detail: isJpg
         ? 'Файл в требуемом формате JPEG.'
-        : 'Загружен другой формат — при экспорте автоматически конвертируется в JPG.',
-      fixAction: isJpg ? undefined : 'Конвертировать в JPG',
+        : 'Загружен другой формат — используйте автофикс «Экспорт в RGB JPG» (качество 94%, без alpha).',
+      fixAction: isJpg ? undefined : 'Конвертировать в RGB JPG',
     });
+
+    const hasAlpha = Boolean(m.hasAlpha);
+    const alphaBlocked = profile.technical.forbidAlpha && hasAlpha;
+    const alphaPct = m.alphaPercent !== undefined ? `${m.alphaPercent.toFixed(1)}%` : 'есть';
+    const isWideGamut = Boolean(m.isWideGamut);
+    const profileLabel = m.colorProfileName?.trim();
+    const colorStatus =
+      m.colorSpace === 'CMYK' || alphaBlocked
+        ? 'fail'
+        : isWideGamut || m.colorSpace !== 'RGB'
+        ? 'warn'
+        : 'pass';
 
     items.push({
       id: 'tech-color',
       category: 'technical',
-      title: 'Цветовой режим RGB',
-      status: m.colorSpace === 'RGB' ? 'pass' : m.colorSpace === 'CMYK' ? 'fail' : 'warn',
-      actual: m.colorSpace,
-      expected: 'RGB (sRGB)',
-      detail:
-        m.colorSpace === 'RGB'
-          ? 'Декодировано в цветовом пространстве sRGB.'
-          : 'Обнаружен потенциально не-RGB профиль — пересохраните через экспорт студии в sRGB JPG.',
+      title: 'Цветовой профиль sRGB без alpha',
+      status: colorStatus,
+      actual: alphaBlocked
+        ? `RGB + Alpha (${alphaPct})`
+        : m.colorSpace === 'CMYK'
+        ? profileLabel || 'CMYK'
+        : isWideGamut
+        ? profileLabel || 'Wide-gamut RGB'
+        : profileLabel
+        ? `${profileLabel} · без alpha`
+        : `${m.colorSpace} · без alpha`,
+      expected: 'sRGB без прозрачности',
+      detail: alphaBlocked
+        ? `Обнаружен альфа-канал (прозрачные пиксели: ${alphaPct}). Площадки требуют непрозрачный sRGB JPG — выполните автофикс.`
+        : m.colorSpace === 'CMYK'
+        ? `В бинарном заголовке обнаружен печатный профиль ${profileLabel || 'CMYK'}. Стриминги отклоняют CMYK или искажают цвета — пересохраните через экспорт в sRGB JPG.`
+        : isWideGamut
+        ? `Встроен расширенный профиль ${profileLabel || 'wide-gamut RGB'}. На части площадок цвета могут потускнеть — экспортируйте в sRGB JPG.`
+        : m.colorSpace === 'RGB'
+        ? m.colorSpaceVerified
+          ? `Бинарный заголовок проверен (${profileLabel || 'RGB'}), прозрачных пикселей нет (alpha = 255).`
+          : 'Декодировано в sRGB, прозрачных пикселей нет (alpha = 255).'
+        : `Профиль файла: ${profileLabel || 'не sRGB'}. Рекомендуется пересохранить через экспорт в sRGB JPG.`,
+      fixAction: colorStatus !== 'pass' ? 'Экспорт в sRGB JPG' : undefined,
     });
   } else {
     items.push({
@@ -397,60 +522,90 @@ export function evaluateCoverModeration(
       title: 'Технические параметры файла',
       status: 'pending',
       actual: 'Измеряется…',
-      expected: '1:1 · ≥3000×3000 · RGB · JPG',
-      detail: 'Анализ пикселей изображения ещё выполняется.',
+      expected: `1:1 · ≥${profile.technical.minSize}×${profile.technical.minSize} · RGB без alpha · JPG`,
+      detail: 'Локальный анализ пикселей и QR-кодов ещё выполняется.',
     });
   }
 
-  // --- 2. IMAGE QUALITY ---
+  // --- 2. IMAGE QUALITY & DETERMINISTIC PIXEL CHECKS ---
   if (m) {
-    const aiBorder = ai?.hasBorderOrFrame ?? false;
-    const pixelBorder = m.borderScore >= 62;
-    const slightBorder = m.borderScore >= 38 && m.borderScore < 62;
+    const pixelBorder = m.borderScore >= profile.quality.borderScoreFail;
+    const slightBorder =
+      m.borderScore >= profile.quality.borderScoreWarn &&
+      m.borderScore < profile.quality.borderScoreFail;
+    const sidesText =
+      m.borderSides && m.borderSides.length > 0 && m.borderSides.length < 4
+        ? ` (${m.borderSides.map((s) => SIDE_LABELS_RU[s]).join(', ')})`
+        : '';
+
     items.push({
       id: 'quality-frame',
       category: 'quality',
       title: 'Отсутствие рамок по краям',
-      status: aiBorder || pixelBorder ? 'fail' : slightBorder ? 'warn' : 'pass',
-      actual:
-        aiBorder || pixelBorder
-          ? `Обнаружена рамка (~${m.estimatedBorderPercent.toFixed(1)}%)`
-          : slightBorder
-          ? `Однородный край (${Math.round(m.borderScore)}/100)`
-          : 'Без рамки (в край)',
-      expected: 'Full-bleed, без рамок',
-      detail:
-        aiBorder || pixelBorder
-          ? 'Модераторы отклоняют любые белые, чёрные и декоративные рамки. Включите автообрезку краёв.'
-          : slightBorder
-          ? 'Края очень однородны — убедитесь визуально, что это фон, а не рамка.'
-          : 'Изображение заполняет квадрат до самых краёв.',
-      fixAction: aiBorder || pixelBorder ? 'Срезать рамку при экспорте' : undefined,
+      status: pixelBorder ? 'fail' : slightBorder ? 'warn' : 'pass',
+      actual: pixelBorder
+        ? `Рамка ~${m.estimatedBorderPercent.toFixed(1)}%${sidesText}`
+        : slightBorder
+        ? `Однородный край (${Math.round(m.borderScore)}/100)${sidesText}`
+        : 'Без рамки (в край)',
+      expected: 'Full-bleed, без однородных полос',
+      detail: pixelBorder
+        ? `Найдены однородные краевые полосы${sidesText}. Модераторы отклоняют белые, чёрные и декоративные рамки — нажмите автофикс «Обрезать рамку».`
+        : slightBorder
+        ? 'Края очень однородны — убедитесь визуально, что это фон, а не рамка.'
+        : 'Изображение заполняет квадрат до самых краёв.',
+      fixAction: pixelBorder ? 'Обрезать рамку' : undefined,
     });
 
-    const aiBlur = (ai?.hasBlurOrArtifacts && !ai?.isStylizedIntentional) ?? false;
-    const lowSharpness = m.sharpnessScore < 16;
-    const softSharpness = m.sharpnessScore >= 16 && m.sharpnessScore < 28;
+    const aiBlur = Boolean(ai?.hasBlurOrArtifacts && !ai?.isStylizedIntentional);
+    const lowSharpness = m.sharpnessScore < profile.quality.sharpnessScoreFail;
+    const softSharpness =
+      m.sharpnessScore >= profile.quality.sharpnessScoreFail &&
+      m.sharpnessScore < profile.quality.sharpnessScoreWarn;
+    const lapLabel =
+      typeof m.laplacianVariance === 'number'
+        ? ` (σ²=${Math.round(m.laplacianVariance)})`
+        : '';
+
     items.push({
       id: 'quality-sharpness',
       category: 'quality',
-      title: 'Резкость и отсутствие пикселизации',
+      title: 'Резкость (дисперсия лапласиана)',
       status: aiBlur || lowSharpness ? 'fail' : softSharpness ? 'warn' : 'pass',
-      actual: `Индекс ${Math.round(m.sharpnessScore)}/100`,
-      expected: 'Чёткое изображение (если мягкость не стилизация)',
+      actual: `${Math.round(m.sharpnessScore)}/100${lapLabel}`,
+      expected: `≥ ${profile.quality.sharpnessScoreWarn}/100 (если не стилизация)`,
       detail:
         aiBlur || lowSharpness
-          ? 'Низкая микроконтрастность или заметные артефакты сжатия.'
+          ? 'Низкая дисперсия лапласиана (размытие или сильные артефакты сжатия).'
           : softSharpness
-          ? 'Мягкая картинка (туман/расфокус). Допустимо, если это намеренная стилизация.'
+          ? 'Мягкая картинка (туман/расфокус). Допустимо, если это намеренная художественная стилизация.'
           : 'Детализация и микроконтраст в норме.',
     });
+
+    if (profile.quality.checkQrCodes) {
+      const qrChecked = typeof m.qrDetected === 'boolean';
+      const hasQr = Boolean(m.qrDetected);
+      items.push({
+        id: 'restrict-qr',
+        category: 'restrictions',
+        title: 'Отсутствие QR-кодов (локально jsQR)',
+        status: !qrChecked ? 'pending' : hasQr ? 'fail' : 'pass',
+        actual: !qrChecked
+          ? 'Ожидает скана'
+          : hasQr
+          ? `Найден QR${m.qrDataPreview ? `: ${m.qrDataPreview.slice(0, 28)}` : ''}`
+          : 'QR не найден',
+        expected: 'Без QR-кодов и ссылок',
+        detail: hasQr
+          ? `Локальный сканер jsQR обнаружил QR-код на обложке${m.qrDataPreview ? ` («${m.qrDataPreview.slice(0, 80)}»)` : ''}. Любые QR-коды и ссылки строго запрещены.`
+          : 'Детерминированное сканирование jsQR не обнаружило QR-кодов (без участия LLM).',
+      });
+    }
   }
 
-  // --- 3. TEXT RULES (THE MODERATOR CASE!) ---
-  const effectiveText = cover.textFree
-    ? ''
-    : (cover.coverText.trim() || ai?.detectedTextExact?.trim() || '');
+  // --- 3. TEXT RULES (tri-state: unknown | has-text | no-text; strictly checked by declared string cover.coverText) ---
+  const textStatus = resolveCoverTextStatus(cover);
+  const effectiveText = textStatus === 'has-text' ? cover.coverText.trim() : '';
   const mainArtists = splitArtistList(metadata.mainArtists);
   const featArtists = splitArtistList(metadata.featuredArtists);
   const allArtists = [...mainArtists, ...featArtists];
@@ -459,7 +614,18 @@ export function evaluateCoverModeration(
   let spacedMismatch: { onCover: string; inForm: string } | null = null;
   let suggestedTextFix: string | null = null;
 
-  if (!effectiveText) {
+  if (textStatus === 'unknown') {
+    items.push({
+      id: 'text-match',
+      category: 'text',
+      title: 'Соответствие текста данным формы',
+      status: 'warn',
+      actual: 'Не проверено',
+      expected: 'Подтвердить «Без текста» или ввести текст',
+      detail:
+        'Для обложки не указано, есть ли на ней текст. Выберите «Без текста», укажите надпись вручную или запустите «ИИ-осмотр» для OCR.',
+    });
+  } else if (textStatus === 'no-text') {
     items.push({
       id: 'text-match',
       category: 'text',
@@ -469,8 +635,22 @@ export function evaluateCoverModeration(
       expected: 'Без текста или точное совпадение с формой',
       detail: 'Обложка без текста допускается всеми площадками и исключает отказ по опечаткам.',
     });
+  } else if (!effectiveText) {
+    items.push({
+      id: 'text-match',
+      category: 'text',
+      title: 'Соответствие текста данным формы',
+      status: 'warn',
+      actual: 'Строка не заполнена',
+      expected: 'Точный текст как на обложке',
+      detail:
+        'Вы отметили наличие текста, но поле пустое. Введите текст точно как на обложке (сохраняя пробелы) или подставьте результат OCR.',
+    });
   } else {
-    // 3a. Spaced letters mismatch (e.g. "S H A M O N X E" vs "SHAMONXE")
+    // 3a. Strict letter-spacing === 0 and no spaced letters mismatch (e.g. "S H A M O N X E" vs "SHAMONXE")
+    const hasCustomSpacing =
+      typeof cover.letterSpacingPx === 'number' && Math.abs(cover.letterSpacingPx) > 0.01;
+
     const checkTargets = [...allArtists, releaseTitle].filter(Boolean);
     for (const target of checkTargets) {
       const mismatch = detectSpacedTokenMismatch(effectiveText, target);
@@ -480,27 +660,30 @@ export function evaluateCoverModeration(
       }
     }
 
-    if (spacedMismatch) {
+    if (spacedMismatch || hasCustomSpacing) {
       items.push({
         id: 'text-spacing',
         category: 'text',
-        title: 'Точное написание без разрядки пробелами',
+        title: 'Точное написание (letter-spacing строго 0)',
         status: 'fail',
-        actual: `На обложке: ${spacedMismatch.onCover}`,
-        expected: `В форме: ${spacedMismatch.inForm}`,
-        detail:
-          `Критическая причина отказа модерации: буквы разделены пробелами или точками («${spacedMismatch.onCover}» вместо «${spacedMismatch.inForm}»).`,
-        fixAction: `Исправить на ${spacedMismatch.inForm}`,
+        actual: spacedMismatch
+          ? `На обложке: ${spacedMismatch.onCover}`
+          : `letter-spacing: ${cover.letterSpacingPx}px`,
+        expected: spacedMismatch ? `В форме: ${spacedMismatch.inForm}` : 'letter-spacing: 0px',
+        detail: spacedMismatch
+          ? `Критическая причина отказа модерации: буквы разделены пробелами или точками («${spacedMismatch.onCover}» вместо «${spacedMismatch.inForm}»).`
+          : `Задан ненулевой межбуквенный интервал (${cover.letterSpacingPx}px). По правилам профиля требуется строго letter-spacing: 0.`,
+        fixAction: spacedMismatch ? `Исправить на ${spacedMismatch.inForm}` : 'Сбросить letter-spacing на 0',
       });
     } else {
       items.push({
         id: 'text-spacing',
         category: 'text',
-        title: 'Точное написание без разрядки пробелами',
+        title: 'Точное написание (letter-spacing строго 0)',
         status: 'pass',
-        actual: 'Совпадает слитно',
+        actual: 'Слитно · 0px',
         expected: allArtists[0] || 'Совпадение с формой',
-        detail: 'Лишних пробелов между буквами не обнаружено.',
+        detail: 'Разрядки пробелами и ненулевого letter-spacing не обнаружено.',
       });
     }
 
@@ -520,7 +703,7 @@ export function evaluateCoverModeration(
       fixAction: badSymbols.length > 0 ? 'Очистить текст' : undefined,
     });
 
-    // 3c. Featuring prefix rule
+    // 3c. Featuring prefix rule (strictly Feat / feat / feat. / ft)
     const invalidFeatMatches = effectiveText.match(INVALID_FEAT_RE);
     const hasFeaturedInForm = featArtists.length > 0;
     const hasValidFeatPrefix = /\b(?:Feat|feat|feat\.|ft)(?=\s)/g.test(effectiveText);
@@ -540,7 +723,7 @@ export function evaluateCoverModeration(
         title: 'Префикс приглашённого артиста (feat.)',
         status: 'fail',
         actual: `Найдено: ${invalidFeatMatches[0]}`,
-        expected: 'Feat, feat, feat. или ft (без кавычек)',
+        expected: profile.text.allowedFeatPrefixes.join(' / '),
         detail:
           'Используйте строго один из разрешённых префиксов: Feat, feat, feat. или ft без кавычек и без точки после ft.',
         fixAction: `Заменить на ${metadata.featPrefix}`,
@@ -564,13 +747,13 @@ export function evaluateCoverModeration(
         title: 'Префикс приглашённого артиста (feat.)',
         status: 'pass',
         actual: hasValidFeatPrefix ? 'Префикс корректен' : 'Имена артистов не вынесены',
-        expected: 'Feat / feat / feat. / ft',
+        expected: profile.text.allowedFeatPrefixes.join(' / '),
         detail: 'Формат указания приглашённого артиста соответствует правилам.',
       });
     }
 
     // 3d. All artists completeness rule
-    if (allArtists.length > 1 && anyArtistMentioned) {
+    if (profile.text.requireAllArtistsWhenAnyShown && allArtists.length > 1 && anyArtistMentioned) {
       const missingArtists = allArtists.filter((artist) => {
         const lowerText = effectiveText.toLocaleLowerCase('ru-RU');
         const lowerArtist = artist.toLocaleLowerCase('ru-RU');
@@ -619,34 +802,33 @@ export function evaluateCoverModeration(
     }
   }
 
-  // --- 4. VISUAL RESTRICTIONS (AI VISION) ---
+  // --- 4. FUZZY VISUAL RESTRICTIONS (Gemini ONLY: logos, movie/cartoon frames, audio format badges) ---
   if (ai) {
     const violations: string[] = [];
     if (ai.hasLogosOrBrands) violations.push('бренды/логотипы');
-    if (ai.hasLinksOrQr) violations.push('ссылки/QR-код');
-    if (ai.hasAudioFormatTags) violations.push('форматы аудио');
     if (ai.hasMovieOrCartoon) violations.push('кадры/персонажи кино или мультфильмов');
+    if (ai.hasAudioFormatTags) violations.push('значки форматов аудио');
     if (ai.hasProhibitedContent) violations.push('запрещённый контент');
 
     items.push({
       id: 'restrict-vision',
       category: 'restrictions',
-      title: 'Визуальные ограничения (ИИ-проверка)',
+      title: 'Нечёткий ИИ-осмотр (логотипы, кино, аудиоформаты)',
       status: violations.length > 0 ? 'fail' : 'pass',
       actual: violations.length > 0 ? violations.join(', ') : 'Нарушений не выявлено',
-      expected: 'Без логотипов, QR, кадров кино и запрещённой символики',
+      expected: 'Без брендов, кадров кино и меток форматов аудио',
       detail: ai.summary,
     });
   } else {
     items.push({
       id: 'restrict-vision',
       category: 'restrictions',
-      title: 'Визуальные ограничения (бренды, QR, кино)',
+      title: 'Нечёткий ИИ-осмотр (логотипы, кино, аудиоформаты)',
       status: 'pending',
       actual: 'Не проверялось',
-      expected: 'ИИ-осмотр содержимого',
+      expected: 'Опционально через Gemini',
       detail:
-        'Запустите бесплатную ИИ-проверку, чтобы найти скрытые логотипы, QR-коды, текст на картинке и кадры из фильмов.',
+        'Опциональная проверка содержимого, которое нельзя измерить пикселями: товарные знаки, кадры/персонажи из фильмов и надписи про аудиоформаты.',
     });
   }
 
@@ -685,6 +867,8 @@ export function evaluateCoverModeration(
   const score = totalCount > 0 ? Math.round((rawScore / totalCount) * 100) : 0;
 
   return {
+    profileId: profile.id,
+    profileName: profile.name,
     overall,
     passedCount,
     warnCount,
@@ -735,8 +919,14 @@ export function rankCovers(
       if (m) {
         badges.push(`${m.width}×${m.height}`);
       }
-      if (cover.textFree || !cover.coverText.trim()) {
+      if (cover.upscaledFrom || cover.resolutionInfo?.isUpscaled) {
+        badges.push('Апскейл');
+      }
+      const cTextStatus = resolveCoverTextStatus(cover);
+      if (cTextStatus === 'no-text') {
         badges.push('Без текста');
+      } else if (cTextStatus === 'unknown') {
+        badges.push('Текст не проверен');
       }
 
       return {

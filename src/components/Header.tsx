@@ -1,11 +1,14 @@
 import { useState } from 'react';
-import { Menu, Upload, X } from 'lucide-react';
+import { Menu, Moon, Sun, Upload, X } from 'lucide-react';
 import type { WorkspaceTab } from '../types/cover';
+import type { StudioTheme } from '../utils/storage';
 
 interface HeaderProps {
   activeTab: WorkspaceTab;
   onSelectTab: (tab: WorkspaceTab) => void;
   onTriggerUpload: () => void;
+  theme?: StudioTheme;
+  onToggleTheme?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
@@ -16,7 +19,13 @@ const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'rules', label: 'Правила' },
 ];
 
-export function Header({ activeTab, onSelectTab, onTriggerUpload }: HeaderProps) {
+export function Header({
+  activeTab,
+  onSelectTab,
+  onTriggerUpload,
+  theme = 'light',
+  onToggleTheme,
+}: HeaderProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const handleSelect = (tab: WorkspaceTab) => {
@@ -67,8 +76,23 @@ export function Header({ activeTab, onSelectTab, onTriggerUpload }: HeaderProps)
           })}
         </nav>
 
-        {/* Zone 3: 1 primary action */}
+        {/* Zone 3: Theme toggle + primary upload action */}
         <div className="flex items-center gap-2 shrink-0">
+          {onToggleTheme && (
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-label={theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему студии'}
+              title={theme === 'dark' ? 'Светлая тема' : 'Тёмная тема студии'}
+              className="inline-flex items-center justify-center w-9 h-9 text-[#536471] hover:text-[#0F1419] hover:bg-[#EFF1F4] border border-[#DFE3E8] rounded-md cursor-pointer shrink-0"
+            >
+              {theme === 'dark' ? (
+                <Sun className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Moon className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={onTriggerUpload}

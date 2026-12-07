@@ -1,0 +1,129 @@
+{
+  "defaultProfileId": "standard",
+  "profiles": [
+    {
+      "id": "standard",
+      "name": "Стандарт дистрибуции",
+      "description": "Базовые требования большинства агрегаторов и стримингов (1:1, ≥3000×3000, RGB без alpha, JPG).",
+      "technical": {
+        "minSize": 3000,
+        "recommendedSize": 3000,
+        "warnSize": 1000,
+        "maxAspectDiff": 0.015,
+        "allowedMimeTypes": ["image/jpeg", "image/jpg"],
+        "requireRgb": true,
+        "forbidAlpha": true,
+        "exportJpgQuality": 0.94
+      },
+      "quality": {
+        "borderScoreWarn": 38,
+        "borderScoreFail": 62,
+        "sharpnessScoreFail": 16,
+        "sharpnessScoreWarn": 28,
+        "checkQrCodes": true
+      },
+      "text": {
+        "allowedFeatPrefixes": ["Feat", "feat", "feat.", "ft"],
+        "forbiddenSymbols": ["&", "«", "»", "-", "—", "–", "(", ")"],
+        "forbidSeparatorX": true,
+        "allowXInsideNames": true,
+        "strictLetterSpacingZero": true,
+        "requireAllArtistsWhenAnyShown": true,
+        "onlyArtistAndTitle": true
+      }
+    },
+    {
+      "id": "apple-music",
+      "name": "Apple Music (строгий)",
+      "description": "Повышенные требования к резкости, отсутствию рамок и строгому совпадению текста с карточкой релиза.",
+      "technical": {
+        "minSize": 3000,
+        "recommendedSize": 4000,
+        "warnSize": 1400,
+        "maxAspectDiff": 0.005,
+        "allowedMimeTypes": ["image/jpeg", "image/jpg"],
+        "requireRgb": true,
+        "forbidAlpha": true,
+        "exportJpgQuality": 0.95
+      },
+      "quality": {
+        "borderScoreWarn": 30,
+        "borderScoreFail": 52,
+        "sharpnessScoreFail": 20,
+        "sharpnessScoreWarn": 34,
+        "checkQrCodes": true
+      },
+      "text": {
+        "allowedFeatPrefixes": ["Feat", "feat", "feat.", "ft"],
+        "forbiddenSymbols": ["&", "«", "»", "-", "—", "–", "(", ")"],
+        "forbidSeparatorX": true,
+        "allowXInsideNames": true,
+        "strictLetterSpacingZero": true,
+        "requireAllArtistsWhenAnyShown": true,
+        "onlyArtistAndTitle": true
+      }
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "description": "Требования Spotify к квадратным обложкам в sRGB без рамок, URL и служебных меток.",
+      "technical": {
+        "minSize": 3000,
+        "recommendedSize": 3000,
+        "warnSize": 1000,
+        "maxAspectDiff": 0.01,
+        "allowedMimeTypes": ["image/jpeg", "image/jpg"],
+        "requireRgb": true,
+        "forbidAlpha": true,
+        "exportJpgQuality": 0.94
+      },
+      "quality": {
+        "borderScoreWarn": 38,
+        "borderScoreFail": 60,
+        "sharpnessScoreFail": 15,
+        "sharpnessScoreWarn": 26,
+        "checkQrCodes": true
+      },
+      "text": {
+        "allowedFeatPrefixes": ["Feat", "feat", "feat.", "ft"],
+        "forbiddenSymbols": ["&", "«", "»", "-", "—", "–", "(", ")"],
+        "forbidSeparatorX": true,
+        "allowXInsideNames": true,
+        "strictLetterSpacingZero": true,
+        "requireAllArtistsWhenAnyShown": true,
+        "onlyArtistAndTitle": true
+      }
+    },
+    {
+      "id": "yandex-vk",
+      "name": "Яндекс Музыка / VK Музыка",
+      "description": "Строгий контроль разрядки пробелами (SHAMONXE vs S H A M O N X E), QR-кодов и спецсимволов.",
+      "technical": {
+        "minSize": 3000,
+        "recommendedSize": 3000,
+        "warnSize": 1000,
+        "maxAspectDiff": 0.01,
+        "allowedMimeTypes": ["image/jpeg", "image/jpg"],
+        "requireRgb": true,
+        "forbidAlpha": true,
+        "exportJpgQuality": 0.94
+      },
+      "quality": {
+        "borderScoreWarn": 34,
+        "borderScoreFail": 56,
+        "sharpnessScoreFail": 18,
+        "sharpnessScoreWarn": 30,
+        "checkQrCodes": true
+      },
+      "text": {
+        "allowedFeatPrefixes": ["Feat", "feat", "feat.", "ft"],
+        "forbiddenSymbols": ["&", "«", "»", "-", "—", "–", "(", ")"],
+        "forbidSeparatorX": true,
+        "allowXInsideNames": true,
+        "strictLetterSpacingZero": true,
+        "requireAllArtistsWhenAnyShown": true,
+        "onlyArtistAndTitle": true
+      }
+    }
+  ]
+}

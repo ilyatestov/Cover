@@ -8,7 +8,8 @@ interface SafeImageProps {
 }
 
 export function SafeImage({ src, alt, className = '' }: SafeImageProps) {
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const failed = failedSrc === src;
 
   if (failed || !src) {
     return (
@@ -30,7 +31,7 @@ export function SafeImage({ src, alt, className = '' }: SafeImageProps) {
       src={src}
       alt={alt}
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
       className={className}
     />
   );

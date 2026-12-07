@@ -58,6 +58,99 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Optional dark studio theme — keeps artwork stages high-contrast and surfaces calm */
+html.theme-dark {
+  color-scheme: dark;
+  background-color: #0d1015;
+  color: #edf0f5;
+}
+
+html.theme-dark body {
+  background-color: #0d1015 !important;
+  color: #edf0f5 !important;
+}
+
+html.theme-dark .bg-\[\#F5F6F8\] {
+  background-color: #0d1015 !important;
+}
+
+html.theme-dark .bg-\[\#F5F6F8\]\/70,
+html.theme-dark .bg-\[\#F5F6F8\]\/80,
+html.theme-dark .bg-\[\#F5F6F8\]\/60 {
+  background-color: #141922 !important;
+}
+
+html.theme-dark .bg-\[\#FFFFFF\],
+html.theme-dark .focus\:bg-white:focus {
+  background-color: #161b24 !important;
+}
+
+html.theme-dark .bg-\[\#EFF1F4\],
+html.theme-dark .hover\:bg-\[\#EFF1F4\]:hover {
+  background-color: #1f2633 !important;
+}
+
+html.theme-dark .border-\[\#DFE3E8\] {
+  border-color: #283141 !important;
+}
+
+html.theme-dark .divide-\[\#DFE3E8\] > :not(:last-child) {
+  border-color: #283141 !important;
+}
+
+html.theme-dark .border-\[\#0F1419\] {
+  border-color: #e5eaf2 !important;
+}
+
+html.theme-dark .text-\[\#0F1419\],
+html.theme-dark .hover\:text-\[\#0F1419\]:hover {
+  color: #edf0f5 !important;
+}
+
+html.theme-dark .text-\[\#536471\] {
+  color: #9ba7b8 !important;
+}
+
+html.theme-dark .text-\[\#1D4ED8\],
+html.theme-dark .hover\:text-\[\#1D4ED8\]:hover {
+  color: #60a5fa !important;
+}
+
+html.theme-dark .text-\[\#15803D\] {
+  color: #4ade80 !important;
+}
+
+html.theme-dark .text-\[\#B45309\] {
+  color: #fbbf24 !important;
+}
+
+html.theme-dark .text-\[\#DC2626\] {
+  color: #f87171 !important;
+}
+
+html.theme-dark .bg-\[\#0F1419\] {
+  background-color: #edf0f5 !important;
+  color: #0d1015 !important;
+}
+
+html.theme-dark .bg-\[\#0F1419\] span,
+html.theme-dark .bg-\[\#0F1419\] svg {
+  color: #0d1015;
+}
+
+html.theme-dark .hover\:bg-\[\#1F2937\]:hover {
+  background-color: #d6dde8 !important;
+}
+
+html.theme-dark input[type="range"] {
+  accent-color: #60a5fa;
+}
+
+html.theme-dark select option {
+  background-color: #161b24;
+  color: #edf0f5;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -68,3 +161,4 @@
     scroll-behavior: auto !important;
   }
 }
+

@@ -1,12 +1,35 @@
-import { useState } from 'react';
-import type { DragEvent } from 'react';
-import { Award, ChevronDown, ChevronUp, Plus, RotateCcw, Trash2 } from 'lucide-react';
-import type { CoverAsset, FeatPrefix, ReleaseMetadata } from '../types/cover';
+import { useEffect, useRef, useState } from 'react';
+import type { ChangeEvent, DragEvent } from 'react';
+import {
+  Award,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  HardDrive,
+  Plus,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import type {
+  CoverAsset,
+  DistributorProfileId,
+  FeatPrefix,
+  ReleaseMetadata,
+} from '../types/cover';
+import {
+  DEFAULT_PROFILE_ID,
+  DISTRIBUTOR_PROFILES,
+} from '../../shared/rulesProfiles';
 import {
   ALLOWED_FEAT_PREFIXES,
   buildCompliantCoverLines,
   evaluateCoverModeration,
 } from '../utils/coverRules';
+import { formatBytes } from '../utils/canvasEngine';
+import { getStorageUsageInfo } from '../utils/storage';
+import type { StorageUsageInfo } from '../utils/storage';
 import { SafeImage } from './SafeImage';
 
 interface SidebarProps {
@@ -21,6 +44,9 @@ interface SidebarProps {
   onUploadFiles: (files: FileList | File[]) => void;
   onResetDemo: () => void;
   onTriggerUpload: () => void;
+  onExportBackup: () => void;
+  onImportBackup: (file: File) => void;
+  onRestoreRecipe?: (cover: CoverAsset) => void;
 }
 
 export function Sidebar({
@@ -35,12 +61,31 @@ export function Sidebar({
   onUploadFiles,
   onResetDemo,
   onTriggerUpload,
+  onExportBackup,
+  onImportBackup,
+  onRestoreRecipe,
 }: SidebarProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [mobileExpanded, setMobileExpanded] = useState(false);
+  const [storageInfo, setStorageInfo] = useState<StorageUsageInfo | null>(null);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const previewLines = buildCompliantCoverLines(metadata);
+
+  useEffect(() => {
+    if (loading) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void getStorageUsageInfo(covers).then((info) => {
+        if (active) setStorageInfo(info);
+      });
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [covers, loading]);
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -50,11 +95,34 @@ export function Sidebar({
     }
   };
 
+  const handleBackupFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      onImportBackup(file);
+      e.target.value = '';
+    }
+  };
+
+  const usedBytes = storageInfo?.libraryBytes ?? 0;
+  const barPct =
+    storageInfo?.percentUsed !== null && storageInfo?.percentUsed !== undefined
+      ? Math.max(2, Math.min(100, storageInfo.percentUsed))
+      : Math.min(100, Math.max(2, (usedBytes / (120 * 1024 * 1024)) * 100));
+
   return (
     <aside
       aria-label="Данные релиза и медиатека обложек"
       className="w-full lg:w-[276px] lg:shrink-0 bg-[#FFFFFF] border-b lg:border-b-0 lg:border-r border-[#DFE3E8] flex flex-col"
     >
+      <input
+        ref={backupInputRef}
+        type="file"
+        accept="application/json,.json"
+        onChange={handleBackupFile}
+        className="hidden"
+        aria-label="Импортировать бэкап медиатеки JSON"
+      />
+
       {/* Compact mobile toggle so the artwork stage is visible above the fold */}
       <button
         type="button"
@@ -176,6 +244,32 @@ export function Sidebar({
             />
           </div>
 
+          <div>
+            <label
+              htmlFor="release-rule-profile"
+              className="block text-[12px] font-medium text-[#536471] mb-1"
+            >
+              Профиль правил
+            </label>
+            <select
+              id="release-rule-profile"
+              value={metadata.profileId ?? DEFAULT_PROFILE_ID}
+              onChange={(e) =>
+                onChangeMetadata({
+                  ...metadata,
+                  profileId: e.target.value as DistributorProfileId,
+                })
+              }
+              className="w-full h-9 px-2.5 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md focus:bg-white cursor-pointer"
+            >
+              {DISTRIBUTOR_PROFILES.map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
           {previewLines.warnings.length > 0 ? (
             <p className="text-[11px] leading-snug text-[#B45309] pt-0.5">
               {previewLines.warnings[0]}
@@ -274,10 +368,26 @@ export function Sidebar({
                 ? `${cover.metrics.width}×${cover.metrics.height}`
                 : '…';
 
+              const nativeSource =
+                cover.upscaledFrom?.sourceWidth ?? cover.sourceSize ?? null;
+              const targetDim =
+                cover.upscaledFrom?.targetWidth ?? cover.metrics?.width ?? 0;
+              const upscaleRatio =
+                nativeSource && targetDim && nativeSource < targetDim
+                  ? targetDim / nativeSource
+                  : 1;
+              const hasHeavyUpscale = upscaleRatio > 2.01;
+              const hasRecipe = Boolean(
+                cover.recipe ||
+                  cover.recipeSnapshot ||
+                  cover.hybridConfig ||
+                  cover.hybridSnapshot
+              );
+
               return (
                 <li
                   key={cover.id}
-                  className={`group flex items-center gap-2.5 p-1.5 rounded-md border ${
+                  className={`group flex items-center gap-2 p-1.5 rounded-md border ${
                     isSelected
                       ? 'bg-[#F5F6F8] border-[#0F1419]'
                       : 'border-transparent hover:bg-[#F5F6F8]/80'
@@ -308,13 +418,28 @@ export function Sidebar({
                           />
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5 text-[11px] text-[#536471] font-mono tabular-nums truncate">
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0 text-[11px] text-[#536471] font-mono tabular-nums leading-tight mt-0.5">
                         <span>{dimText}</span>
                         <span aria-hidden="true">·</span>
                         <span className={`font-sans font-medium ${statusColor}`}>
                           {statusLabel}
                         </span>
                       </div>
+                      {nativeSource && (
+                        <div className="flex flex-wrap items-center gap-x-1 text-[10px] leading-tight mt-0.5 font-sans">
+                          <span className="text-[#536471] tabular-nums">
+                            исходник {nativeSource}px
+                          </span>
+                          {hasHeavyUpscale && (
+                            <span
+                              title={`Увеличено в ${upscaleRatio.toFixed(1)}× — проверьте резкость деталей`}
+                              className="text-[#B45309] font-semibold tabular-nums"
+                            >
+                              · &gt;2× ({upscaleRatio.toFixed(1)}×)
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </button>
 
@@ -341,14 +466,31 @@ export function Sidebar({
                       </button>
                     </div>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(cover.id)}
-                      aria-label={`Удалить обложку ${cover.name}`}
-                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 text-[#536471] hover:text-[#DC2626] rounded cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
+                    <div className="flex items-center shrink-0">
+                      {hasRecipe && onRestoreRecipe && (
+                        <button
+                          type="button"
+                          onClick={() => onRestoreRecipe(cover)}
+                          title={
+                            cover.hybridConfig || cover.hybridSnapshot
+                              ? 'Открыть рецепт в «Гибриде»'
+                              : 'Открыть рецепт в «Генераторе»'
+                          }
+                          aria-label={`Открыть рецепт ${cover.name}`}
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-[#536471] hover:text-[#1D4ED8] rounded cursor-pointer"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(cover.id)}
+                        aria-label={`Удалить обложку ${cover.name}`}
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 text-[#536471] hover:text-[#DC2626] rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   )}
                 </li>
               );
@@ -356,11 +498,58 @@ export function Sidebar({
           </ul>
         )}
 
-        <p className="mt-auto pt-4 text-[11px] leading-relaxed text-[#536471]">
-          Перетащите JPG, PNG или WEBP сюда. Всё хранится локально в браузере.
-        </p>
+        {/* Storage usage indicator & JSON backup */}
+        <div className="mt-auto pt-4 space-y-2.5 border-t border-[#DFE3E8]/70">
+          <div data-testid="storage-usage-meter" className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] text-[#536471]">
+              <span className="inline-flex items-center gap-1">
+                <HardDrive className="w-3 h-3" aria-hidden="true" />
+                <span>Занято:</span>
+              </span>
+              <span className="font-mono tabular-nums text-[#0F1419]">
+                {formatBytes(usedBytes)}
+                {storageInfo?.percentUsed !== null && storageInfo?.percentUsed !== undefined
+                  ? ` (${storageInfo.percentUsed}%)`
+                  : ''}
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-[#DFE3E8] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all ${
+                  barPct > 80 ? 'bg-[#DC2626]' : barPct > 55 ? 'bg-[#B45309]' : 'bg-[#1D4ED8]'
+                }`}
+                style={{ width: `${barPct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={onExportBackup}
+              disabled={covers.length === 0}
+              className="inline-flex items-center justify-center gap-1 h-7 px-2 text-[11px] font-medium text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded hover:bg-white disabled:opacity-40 cursor-pointer"
+            >
+              <Download className="w-3 h-3" aria-hidden="true" />
+              <span>Бэкап JSON</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => backupInputRef.current?.click()}
+              className="inline-flex items-center justify-center gap-1 h-7 px-2 text-[11px] font-medium text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded hover:bg-white cursor-pointer"
+            >
+              <Upload className="w-3 h-3" aria-hidden="true" />
+              <span>Импорт</span>
+            </button>
+          </div>
+
+          <p className="text-[11px] leading-relaxed text-[#536471]">
+            Перетащите JPG, PNG или WEBP сюда либо вставьте картинку через Ctrl+V.
+          </p>
+        </div>
       </section>
       </div>
     </aside>
   );
 }
+
