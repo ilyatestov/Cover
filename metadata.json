@@ -1,0 +1,8 @@
+{
+  "name": "SLEEVE",
+  "description": "Студия генерации, анализа, гибридного синтеза и выбора музыкальных обложек по правилам дистрибуции (3000×3000 RGB JPG).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
