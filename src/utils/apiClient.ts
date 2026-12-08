@@ -2,6 +2,8 @@ import type {
   AiArtDirectionResponse,
   AiComparisonVerdict,
   AiConceptExpansionResponse,
+  AiFusionPlanResponse,
+  AiFusionRole,
   AiHybridRecipeResponse,
   AiModerationResult,
   CleanCoverResponse,
@@ -216,12 +218,35 @@ export class NeuralBlendError extends Error {
   }
 }
 
+export async function requestAiFusionPlan(payload: {
+  images: Array<{
+    id?: string;
+    name?: string;
+    base64: string;
+    mimeType: string;
+    weight: number;
+    role: AiFusionRole;
+  }>;
+  goal?: string;
+  metadata: ReleaseMetadata;
+}): Promise<AiFusionPlanResponse> {
+  return postJson<AiFusionPlanResponse>('/api/ai-fusion-plan', payload);
+}
+
 export async function requestNeuralBlend(payload: {
-  images: Array<{ id?: string; name?: string; base64: string; mimeType: string }>;
+  images: Array<{
+    id?: string;
+    name?: string;
+    base64: string;
+    mimeType: string;
+    weight?: number;
+    role?: AiFusionRole;
+  }>;
   balance: number;
   goal?: string;
   mode: NeuralBlendMode;
   transferMode?: NeuralTransferMode;
+  customPrompt?: string;
 }): Promise<NeuralBlendResponse> {
   const res = await fetch('/api/blend-images', {
     method: 'POST',

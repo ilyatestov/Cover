@@ -78,10 +78,19 @@ export function useHistoryState<T>(
     bumpMeta((v) => v + 1);
   }, []);
 
+  const reset = useCallback((next: T | ((prev: T) => T)) => {
+    pastRef.current = [];
+    futureRef.current = [];
+    lastPushAtRef.current = 0;
+    setState(next);
+    bumpMeta((v) => v + 1);
+  }, []);
+
   return {
     value: state,
     set: setWithHistory,
     replaceSilent: replaceWithoutHistory,
+    reset,
     undo,
     redo,
     clearHistory,

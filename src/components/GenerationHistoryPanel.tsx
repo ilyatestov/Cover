@@ -136,7 +136,7 @@ export function GenerationHistoryPanel({
           {filtered.map((entry) => {
             const rec = entry.record;
             const isExpanded = expandedId === entry.id;
-            const savedCover = entry.savedCoverId ? coverMap.get(entry.savedCoverId) : undefined;
+            const savedCover = entry.coverId ? coverMap.get(entry.coverId) : undefined;
             const parentCover = rec.parentCoverId ? coverMap.get(rec.parentCoverId) : undefined;
             const thumbSrc = entry.thumbUrl || savedCover?.src || parentCover?.src || '';
             const refs = (rec.referenceIds ?? [])

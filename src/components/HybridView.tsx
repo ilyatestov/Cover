@@ -1,68 +1,102 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import {
-  ArrowLeftRight,
+  ArrowDown,
+  ArrowUp,
   BookmarkPlus,
+  Copy,
   Download,
   Eraser,
+  Eye,
+  EyeOff,
+  FlipHorizontal2,
+  FlipVertical2,
+  GitCompare,
   Grid3X3,
   Layers,
   Loader2,
+  Lock,
+  Move,
   Paintbrush,
+  Plus,
   Redo2,
   RotateCcw,
   Scale,
-  Shuffle,
+  SlidersHorizontal,
   Sparkles,
+  Trash2,
   Undo2,
+  Unlock,
   Upload,
-  Wand2,
 } from 'lucide-react';
 import type {
+  AiFusionReferenceWeight,
   CoverAsset,
+  FusionBlendMode,
+  FusionDocument,
+  FusionLayer,
+  FusionMaskPreset,
+  FusionTextureId,
   GenerationMode,
   HybridConfig,
-  HybridLayout,
-  NeuralBlendMode,
-  NeuralBlendResponse,
-  NeuralBlendResultItem,
-  NeuralTransferMode,
+  ProjectHybridRecord,
+  ProjectTypographySettings,
   ReleaseMetadata,
-  SafeBlendMode,
 } from '../types/cover';
 import { buildCompliantCoverLines } from '../utils/coverRules';
-import {
-  buildInterpolationSteps,
-  normalizeReferenceWeights,
-} from '../utils/lineage';
 import {
   downloadCanvasAsJpg,
   downloadCanvasAsPng,
   formatBytes,
-  imageToCompactBase64,
-  renderHybridCover,
+  loadImage,
 } from '../utils/canvasEngine';
 import {
-  NeuralBlendError,
-  requestAiHybridRecipe,
-  requestNeuralBlend,
-} from '../utils/apiClient';
-import { suggestHybridPairs } from '../utils/pairMatcher';
-import {
-  generateCanvasMorphSamples,
-  type MorphSample,
-} from '../utils/morphStrip';
+  FUSION_BLEND_MODES,
+  FUSION_LAYOUT_PRESETS,
+  FUSION_MASK_PRESETS,
+  FUSION_TEXTURE_PRESETS,
+  MASK_CANVAS_SIZE,
+  MAX_FUSION_LAYERS,
+  addLayerToDoc,
+  applyFusionLayoutPreset,
+  clampNumber,
+  createImageLayer,
+  createInitialFusionDocument,
+  createTextureLayer,
+  duplicateLayerInDoc,
+  fusionDocFromHybridConfig,
+  fusionDocumentToCompatHybridConfig,
+  moveLayerInDoc,
+  normalizeAiFusionWeights,
+  removeLayerFromDoc,
+  renderFusionDocument,
+  updateLayerInDoc,
+} from '../utils/fusionEngine';
+import type { FusionLayoutPresetId } from '../utils/fusionEngine';
+import { cloneTypography } from '../utils/projects';
 import {
   useHistoryState,
   useScopedUndoRedoShortcuts,
 } from '../hooks/useHistoryState';
+import { AiFusionPanel } from './AiFusionPanel';
+import { MorphStudioPanel } from './MorphStudioPanel';
 import { SafeImage } from './SafeImage';
 import { StreamingPreview } from './StreamingPreview';
 import { TypographyControls } from './TypographyControls';
 
+type StudioMode = 'manual' | 'ai-fusion' | 'morph';
+type InspectorTab = 'layers' | 'layer' | 'master';
+type CanvasTool = 'move' | 'brush-hide' | 'brush-reveal';
+
 interface HybridViewProps {
+  projectId?: string;
   covers: CoverAsset[];
+  allCovers?: CoverAsset[];
   metadata: ReleaseMetadata;
+  projectTypography?: ProjectTypographySettings;
+  onChangeProjectTypography?: (patch: Partial<ProjectTypographySettings>) => void;
+  hybridRecipes?: ProjectHybridRecord[];
+  aiConfigured?: boolean;
   launchRequest?: { nonce: number; patch: Partial<HybridConfig> } | null;
   onSaveHybrid: (params: {
     name: string;
@@ -82,1891 +116,1904 @@ interface HybridViewProps {
   onNotify: (message: string) => void;
 }
 
-const LAYOUT_OPTIONS: Array<{ id: HybridLayout; label: string }> = [
-  { id: 'double-exposure', label: 'Двойная экспозиция' },
-  { id: 'luma-matte', label: 'Маска яркости (Luma)' },
-  { id: 'frequency-split', label: 'Свет A + детали B' },
-  { id: 'noise-dissolve', label: 'Шумовой переход' },
-  { id: 'diagonal-split', label: 'Диагональ' },
-  { id: 'portal-circle', label: 'Круг-портал' },
-  { id: 'portal-arch', label: 'Арка-портал' },
-  { id: 'radial-morph', label: 'Радиальный морф' },
-  { id: 'color-transfer', label: 'Перенос палитры' },
-  { id: 'vertical-split', label: 'Вертикаль' },
-  { id: 'horizontal-split', label: 'Горизонталь' },
-  { id: 'triptych', label: 'Триптих' },
-  { id: 'grid-quad', label: 'Коллаж 2×2' },
-  { id: 'brush-mask', label: 'Кисть-маска' },
-];
+const PREVIEW_SIZE = 720;
 
-const TRANSFER_MODE_OPTIONS: ReadonlyArray<{
-  id: NeuralTransferMode;
+const TEXTURE_SWATCH_CLASSES: Record<FusionTextureId, string> = {
+  'film-grain': 'bg-gradient-to-br from-neutral-600 via-neutral-500 to-neutral-700',
+  'dust-scratches': 'bg-gradient-to-br from-neutral-900 via-neutral-800 to-neutral-600',
+  'warm-leak': 'bg-gradient-to-r from-amber-500 via-orange-600 to-neutral-900',
+  'cool-prism': 'bg-gradient-to-br from-neutral-900 via-blue-500 to-indigo-400',
+  'paper-fiber': 'bg-gradient-to-br from-stone-300 via-stone-400 to-stone-500',
+  'halftone-dots': 'bg-gradient-to-br from-zinc-700 via-zinc-500 to-zinc-800',
+};
+
+function createSolidWhiteMaskCanvas(): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = MASK_CANVAS_SIZE;
+  c.height = MASK_CANVAS_SIZE;
+  const ctx = c.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, MASK_CANVAS_SIZE, MASK_CANVAS_SIZE);
+  }
+  return c;
+}
+
+function invertMaskDataUrl(dataUrl: string): Promise<string> {
+  return loadImage(dataUrl).then((img) => {
+    const c = document.createElement('canvas');
+    c.width = MASK_CANVAS_SIZE;
+    c.height = MASK_CANVAS_SIZE;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, MASK_CANVAS_SIZE, MASK_CANVAS_SIZE);
+      const id = ctx.getImageData(0, 0, MASK_CANVAS_SIZE, MASK_CANVAS_SIZE);
+      const d = id.data;
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = 255;
+        d[i + 1] = 255;
+        d[i + 2] = 255;
+        d[i + 3] = 255 - d[i + 3];
+      }
+      ctx.putImageData(id, 0, 0);
+    }
+    const out = c.toDataURL('image/png');
+    c.width = 0;
+    c.height = 0;
+    return out;
+  });
+}
+
+function SliderRow({
+  label,
+  valueText,
+  min,
+  max,
+  step = 1,
+  value,
+  onChange,
+  disabled,
+  testId,
+}: {
   label: string;
-  hint: string;
-}> = [
-  { id: 'fuse', label: 'Цельное слияние', hint: 'Сюжет A + атмосфера B' },
-  { id: 'style', label: 'Стиль B → A', hint: 'Художественная техника и фактура' },
-  { id: 'lighting', label: 'Свет и цвет B → A', hint: 'Палитра, контраст и настроение' },
-  { id: 'object', label: 'Объект B → сцена A', hint: 'Вписать силуэт B в сцену A' },
-];
-
-const BLEND_OPTIONS: Array<{ id: SafeBlendMode; label: string }> = [
-  { id: 'screen', label: 'Экран (Screen)' },
-  { id: 'soft-light', label: 'Мягкий свет (Soft Light)' },
-  { id: 'overlay', label: 'Перекрытие (Overlay)' },
-  { id: 'lighten', label: 'Замена светлым (Lighten)' },
-  { id: 'multiply', label: 'Умножение (Multiply)' },
-  { id: 'hard-light', label: 'Жёсткий свет (Hard Light)' },
-  { id: 'difference', label: 'Разница (Difference)' },
-];
-
-
+  valueText: string;
+  min: number;
+  max: number;
+  step?: number;
+  value: number;
+  onChange: (next: number) => void;
+  disabled?: boolean;
+  testId?: string;
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-[#536471] font-medium">{label}</span>
+        <span className="font-mono tabular-nums text-[#0F1419]">{valueText}</span>
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        disabled={disabled}
+        data-testid={testId}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="w-full h-1.5 accent-[#1D4ED8] cursor-pointer disabled:opacity-40"
+      />
+    </div>
+  );
+}
 
 export function HybridView({
+  projectId = 'proj-default',
   covers,
+  allCovers,
   metadata,
+  projectTypography,
+  onChangeProjectTypography,
+  hybridRecipes = [],
+  aiConfigured = false,
   launchRequest,
   onSaveHybrid,
   onSendToCompare,
   onTriggerUpload,
   onNotify,
 }: HybridViewProps) {
-  const configHistory = useHistoryState<HybridConfig>(() => ({
-    primaryId: covers[0]?.id ?? '',
-    secondaryId: covers[1]?.id ?? covers[0]?.id ?? '',
-    accentId: null,
-    layout: 'double-exposure',
-    blendMode: 'screen',
-    balance: 50,
-    colorWeight: 0,
-    accentOpacity: 24,
-    feather: 36,
-    splitAngle: -24,
-    portalSize: 54,
-    invertMask: false,
-    layerBScale: 100,
-    layerBOffsetX: 0,
-    layerBOffsetY: 0,
-    maskDataUrl: null,
-    grain: 20,
-    contrast: 108,
-    saturation: 104,
-    vignette: 26,
-    chromaticShift: 0,
-    typographyPlacement: 'none',
-    includeArtist: true,
-    includeTitle: true,
-    textColor: 'auto',
-    textScale: 100,
-    textUppercase: true,
-    textFont: 'Manrope',
-    textWeight: 700,
-    textBackdrop: 'scrim',
-    textTrackingEm: 0,
-    ...(launchRequest?.patch ?? {}),
-  }));
-  const config = configHistory.value;
-  const setConfig = configHistory.set;
+  const sharedPool = allCovers && allCovers.length > 0 ? allCovers : covers;
   const rootRef = useRef<HTMLDivElement | null>(null);
-  useScopedUndoRedoShortcuts(
-    rootRef,
-    configHistory.undo,
-    configHistory.redo,
-    configHistory.canUndo,
-    configHistory.canRedo
-  );
+  const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const activeMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dragStateRef = useRef<{
+    active: boolean;
+    mode: CanvasTool;
+    layerId: string;
+    startClientX: number;
+    startClientY: number;
+    startOffsetX: number;
+    startOffsetY: number;
+    lastMaskX: number;
+    lastMaskY: number;
+    didMutate: boolean;
+  } | null>(null);
+  const lastProjectIdRef = useRef<string>(projectId);
+  const lastLaunchNonceRef = useRef<number | null>(null);
+  const renderSeqRef = useRef<number>(0);
 
-  const pairSuggestions = useMemo(() => suggestHybridPairs(covers, 3), [covers]);
-
-  const [studioMode, setStudioMode] = useState<'canvas' | 'neural'>('canvas');
-  const [neuralMode, setNeuralMode] = useState<NeuralBlendMode>('single');
-  const [neuralTransferMode, setNeuralTransferMode] = useState<NeuralTransferMode>('fuse');
-  const [morphMatrix, setMorphMatrix] = useState<MorphSample[]>([]);
-  const [morphLoading, setMorphLoading] = useState(false);
-  const [morphSaving, setMorphSaving] = useState(false);
-  const [neuralGoal, setNeuralGoal] = useState(
-    'Цельная музыкальная обложка 1:1, единый свет, композиция без швов и без текста'
-  );
-  const [neuralLoading, setNeuralLoading] = useState(false);
-  const [neuralError, setNeuralError] = useState<string | null>(null);
-  const [neuralCooldownSec, setNeuralCooldownSec] = useState(0);
-  const [neuralResult, setNeuralResult] = useState<NeuralBlendResponse | null>(null);
-  const [savingNeuralIdx, setSavingNeuralIdx] = useState<number | null>(null);
-  const [exportFormat, setExportFormat] = useState<'jpeg' | 'png'>('jpeg');
-
-  const [goal, setGoal] = useState(
-    'Кинематографичный контрастный гибрид, сильный силуэт в миниатюре'
-  );
-  const [previewUrl, setPreviewUrl] = useState('');
-  const [spectrumThumbs, setSpectrumThumbs] = useState<Array<{ label: string; url: string; config: HybridConfig }>>([]);
-  const [brushMode, setBrushMode] = useState<'paint' | 'erase'>('paint');
-  const [brushSize, setBrushSize] = useState(14);
-  const [isAiLoading, setIsAiLoading] = useState(false);
+  const [studioMode, setStudioMode] = useState<StudioMode>('manual');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('layers');
+  const [pickerScope, setPickerScope] = useState<'project' | 'all'>('project');
+  const [tool, setTool] = useState<CanvasTool>('move');
+  const [brushSize, setBrushSize] = useState<number>(64);
+  const [brushSoftness, setBrushSoftness] = useState<number>(65);
+  const [showSafeGrid, setShowSafeGrid] = useState<boolean>(false);
+  const [exportFormat, setExportFormat] = useState<'jpg' | 'png'>('jpg');
+  const [saveSize, setSaveSize] = useState<1500 | 3000>(1500);
   const [isSaving, setIsSaving] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
-  const [aiError, setAiError] = useState<string | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const paintingRef = useRef(false);
-  const lastLaunchNonceRef = useRef<number | null>(launchRequest?.nonce ?? null);
+  const [previewThumbUrl, setPreviewThumbUrl] = useState<string>('');
+  const [lastSavedIds, setLastSavedIds] = useState<string[]>([]);
 
+  const docHistory = useHistoryState<FusionDocument>(
+    () =>
+      createInitialFusionDocument(
+        covers.length > 0 ? covers : sharedPool,
+        projectTypography
+      ),
+    { maxEntries: 35, coalesceMs: 380 }
+  );
+  const doc = docHistory.value;
+
+  const [activeLayerId, setActiveLayerId] = useState<string | null>(
+    () => doc.layers[doc.layers.length - 1]?.id ?? null
+  );
+
+  useScopedUndoRedoShortcuts(
+    rootRef,
+    docHistory.undo,
+    docHistory.redo,
+    docHistory.canUndo,
+    docHistory.canRedo
+  );
+
+  const coverMap = useMemo(() => {
+    const m = new Map<string, CoverAsset>();
+    for (const c of sharedPool) m.set(c.id, c);
+    for (const c of covers) m.set(c.id, c);
+    return m;
+  }, [sharedPool, covers]);
+
+  const coverSrcMap = useMemo(() => {
+    const m = new Map<string, string>();
+    coverMap.forEach((v, k) => m.set(k, v.src));
+    return m;
+  }, [coverMap]);
+
+  // Reset compositor cleanly when switching active project
   useEffect(() => {
-    if (neuralCooldownSec <= 0) return;
-    const id = window.setInterval(() => {
-      setNeuralCooldownSec((prev) => (prev <= 1 ? 0 : prev - 1));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [neuralCooldownSec]);
+    if (lastProjectIdRef.current === projectId) return;
+    lastProjectIdRef.current = projectId;
+    const fresh = createInitialFusionDocument(covers, projectTypography);
+    docHistory.reset(fresh);
+    setActiveLayerId(fresh.layers[fresh.layers.length - 1]?.id ?? null);
+    setLastSavedIds([]);
+    setTool('move');
+  }, [projectId, covers, projectTypography, docHistory]);
 
-  // Sync incoming pair/snapshot launch requests from CompareView or AnalyzerView
+  // Auto-seed initial layers if project started empty and user just uploaded/generated covers
+  useEffect(() => {
+    if (doc.layers.length === 0 && covers.length > 0) {
+      const fresh = createInitialFusionDocument(covers, projectTypography);
+      docHistory.replaceSilent(fresh);
+      setActiveLayerId(fresh.layers[fresh.layers.length - 1]?.id ?? null);
+    }
+  }, [covers, doc.layers.length, docHistory, projectTypography]);
+
+  // Keep activeLayerId valid after undo/redo/delete
+  useEffect(() => {
+    if (doc.layers.length === 0) {
+      if (activeLayerId !== null) setActiveLayerId(null);
+      return;
+    }
+    if (!activeLayerId || !doc.layers.some((l) => l.id === activeLayerId)) {
+      setActiveLayerId(doc.layers[doc.layers.length - 1].id);
+    }
+  }, [doc.layers, activeLayerId]);
+
+  // Handle incoming launchRequest (e.g. CompareView "Скрестить пару" or Sidebar recipe restore)
   useEffect(() => {
     if (!launchRequest || launchRequest.nonce === lastLaunchNonceRef.current) return;
     lastLaunchNonceRef.current = launchRequest.nonce;
-    setConfig((prev) => ({
-      ...prev,
-      ...launchRequest.patch,
-    }));
-  }, [launchRequest]);
-
-  // Keep selected layer IDs valid if user deletes covers
-  const primary = useMemo(
-    () => covers.find((c) => c.id === config.primaryId) ?? covers[0] ?? null,
-    [covers, config.primaryId]
-  );
-  const secondary = useMemo(
-    () =>
-      covers.find((c) => c.id === config.secondaryId) ??
-      covers[1] ??
-      covers[0] ??
-      null,
-    [covers, config.secondaryId]
-  );
-  const accent = useMemo(
-    () => (config.accentId ? covers.find((c) => c.id === config.accentId) ?? null : null),
-    [covers, config.accentId]
-  );
-
-  const safeLines = useMemo(() => buildCompliantCoverLines(metadata), [metadata]);
-  const weights = useMemo(
-    () => normalizeReferenceWeights(config.balance, config.accentOpacity, Boolean(accent)),
-    [config.balance, config.accentOpacity, accent]
-  );
-
-  // Ensure offscreen 256x256 brush mask buffer exists
-  const ensureMaskCanvas = useCallback(() => {
-    if (!maskCanvasRef.current) {
-      const c = document.createElement('canvas');
-      c.width = 256;
-      c.height = 256;
-      maskCanvasRef.current = c;
-    }
-    return maskCanvasRef.current;
-  }, []);
-
-  const stampBrushAtEvent = useCallback(
-    (e: ReactPointerEvent<HTMLCanvasElement>) => {
-      const view = canvasRef.current;
-      if (!view) return;
-      const rect = view.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const nx = (e.clientX - rect.left) / rect.width;
-      const ny = (e.clientY - rect.top) / rect.height;
-      const mc = ensureMaskCanvas();
-      const mctx = mc.getContext('2d');
-      if (!mctx) return;
-
-      const x = nx * mc.width;
-      const y = ny * mc.height;
-      const r = Math.max(6, (brushSize / 100) * mc.width);
-
-      mctx.save();
-      mctx.globalCompositeOperation = brushMode === 'erase' ? 'destination-out' : 'source-over';
-      const grad = mctx.createRadialGradient(x, y, r * 0.25, x, y, r);
-      grad.addColorStop(0, 'rgba(0,0,0,0.95)');
-      grad.addColorStop(1, 'rgba(0,0,0,0)');
-      mctx.fillStyle = grad;
-      mctx.beginPath();
-      mctx.arc(x, y, r, 0, Math.PI * 2);
-      mctx.fill();
-      mctx.restore();
-
-      const nextMaskUrl = mc.toDataURL('image/png');
-      setConfig((prev) => ({ ...prev, maskDataUrl: nextMaskUrl }));
-    },
-    [brushMode, brushSize, ensureMaskCanvas]
-  );
-
-  const handleClearMask = () => {
-    const mc = ensureMaskCanvas();
-    const mctx = mc.getContext('2d');
-    mctx?.clearRect(0, 0, mc.width, mc.height);
-    setConfig((prev) => ({ ...prev, maskDataUrl: null }));
-  };
-
-  // Throttled live 1:1 preview render via requestAnimationFrame (avoids jank while dragging sliders)
-  useEffect(() => {
-    if (!primary || !secondary || !canvasRef.current) return;
-    let active = true;
-    const rafId = window.requestAnimationFrame(() => {
-      if (!active || !canvasRef.current) return;
-      renderHybridCover(
-        canvasRef.current,
-        {
-          primary: primary.src,
-          secondary: secondary.src,
-          accent: accent?.src ?? null,
-        },
-        config,
-        metadata,
-        820
-      )
-        .then(() => {
-          if (!active || !canvasRef.current) return;
-          try {
-            setPreviewUrl(canvasRef.current.toDataURL('image/jpeg', 0.78));
-          } catch {
-            // Ignore tainted canvas
-          }
-        })
-        .catch(() => {
-          // Keep last frame
-        });
-    });
-    return () => {
-      active = false;
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [primary, secondary, accent, config, metadata]);
-
-  // Render 5-step intermediate "between A and B" live mini-thumbnails (debounced)
-  useEffect(() => {
-    if (!primary || !secondary) return;
-    let active = true;
-    const timer = window.setTimeout(async () => {
-      const steps = buildInterpolationSteps(
-        {
-          ...config,
-          typographyPlacement: 'none',
-          grain: 0,
-        },
-        5
-      );
-      const mini = document.createElement('canvas');
-      mini.width = 128;
-      mini.height = 128;
-      const results: Array<{ label: string; url: string; config: HybridConfig }> = [];
-      try {
-        for (const step of steps) {
-          if (!active) return;
-          await renderHybridCover(
-            mini,
-            { primary: primary.src, secondary: secondary.src, accent: accent?.src ?? null },
-            step.config,
-            metadata,
-            128
-          );
-          results.push({
-            label: step.label,
-            url: mini.toDataURL('image/jpeg', 0.72),
-            config: {
-              ...step.config,
-              typographyPlacement: config.typographyPlacement,
-              grain: config.grain,
-            },
-          });
-        }
-        if (active) setSpectrumThumbs(results);
-      } catch {
-        // Ignore transient decode error
-      } finally {
-        mini.width = 0;
-        mini.height = 0;
-      }
-    }, 180);
-
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [
-    primary,
-    secondary,
-    accent,
-    config.layout,
-    config.blendMode,
-    config.feather,
-    config.splitAngle,
-    config.invertMask,
-    config.contrast,
-    config.saturation,
-    config.colorWeight,
-    config.accentOpacity,
-    config.layerBScale,
-    config.layerBOffsetX,
-    config.layerBOffsetY,
-    config.maskDataUrl,
-    metadata,
-  ]);
-
-  if (covers.length < 2 || !primary || !secondary) {
-    return (
-      <div className="max-w-[640px] mx-auto py-16 text-center space-y-4">
-        <h1 className="text-[24px] font-bold text-[#0F1419]">
-          Для гибрида нужно минимум 2 изображения
-        </h1>
-        <p className="text-[14px] text-[#536471]">
-          Загрузите ещё хотя бы одну картинку или создайте вариант во вкладке «Генератор»,
-          чтобы смешивать слои, делать коллажи и перенос цвета.
-        </p>
-        <button
-          type="button"
-          onClick={onTriggerUpload}
-          className="inline-flex items-center gap-2 h-10 px-5 bg-[#0F1419] text-white text-[13px] font-medium rounded-md hover:bg-[#1F2937] cursor-pointer"
-        >
-          <Upload className="w-4 h-4" aria-hidden="true" />
-          <span>Загрузить изображения</span>
-        </button>
-      </div>
+    const loaded = fusionDocFromHybridConfig(
+      launchRequest.patch,
+      sharedPool,
+      projectTypography
     );
-  }
+    docHistory.set(loaded);
+    setActiveLayerId(loaded.layers[loaded.layers.length - 1]?.id ?? null);
+    setStudioMode('manual');
+    setInspectorTab('layers');
+  }, [launchRequest, sharedPool, projectTypography, docHistory]);
 
-  const handleSwap = () => {
-    setConfig((prev) => ({
-      ...prev,
-      primaryId: secondary.id,
-      secondaryId: primary.id,
-    }));
+  const activeLayer: FusionLayer | null = useMemo(
+    () => doc.layers.find((l) => l.id === activeLayerId) ?? doc.layers[doc.layers.length - 1] ?? null,
+    [doc.layers, activeLayerId]
+  );
+
+  // Sync live 720x720 sRGB preview canvas whenever document or metadata changes
+  useEffect(() => {
+    if (studioMode !== 'manual' || !stageCanvasRef.current) return;
+    const seq = ++renderSeqRef.current;
+    const canvas = stageCanvasRef.current;
+    void renderFusionDocument(canvas, doc, coverSrcMap, metadata, PREVIEW_SIZE, {
+      loadedImageCache: imageCacheRef.current,
+    }).then(() => {
+      if (seq !== renderSeqRef.current) return;
+      try {
+        setPreviewThumbUrl(canvas.toDataURL('image/jpeg', 0.78));
+      } catch {
+        // Ignore SecurityError if tainted
+      }
+    });
+  }, [doc, coverSrcMap, metadata, studioMode]);
+
+  // ── Layer mutations ────────────────────────────────────────────────────────
+
+  const handleUpdateActiveLayer = useCallback(
+    (patch: Partial<FusionLayer>) => {
+      if (!activeLayer) return;
+      docHistory.set((prev) => updateLayerInDoc(prev, activeLayer.id, patch));
+    },
+    [activeLayer, docHistory]
+  );
+
+  const handleAddImageLayer = (cover: CoverAsset) => {
+    if (doc.layers.length >= MAX_FUSION_LAYERS) {
+      onNotify(`Достигнут лимит: максимум ${MAX_FUSION_LAYERS} слоёв на холсте.`);
+      return;
+    }
+    const isFirst = doc.layers.length === 0;
+    const layer = createImageLayer(cover, {
+      blendMode: isFirst ? 'source-over' : 'screen',
+      opacity: isFirst ? 100 : 65,
+    });
+    docHistory.set((prev) => addLayerToDoc(prev, layer));
+    setActiveLayerId(layer.id);
+    onNotify(`Слой «${cover.name}» добавлен (${doc.layers.length + 1}/${MAX_FUSION_LAYERS}).`);
   };
 
-  const handleRandomMix = () => {
-    const layouts = LAYOUT_OPTIONS.map((o) => o.id);
-    const blends = BLEND_OPTIONS.map((o) => o.id);
-    const nextLayout = layouts[Math.floor(Math.random() * layouts.length)];
-    const nextBlend = blends[Math.floor(Math.random() * blends.length)];
-    setConfig((prev) => ({
-      ...prev,
-      layout: nextLayout,
-      blendMode: nextBlend,
-      balance: 35 + Math.floor(Math.random() * 45),
-      feather: Math.floor(Math.random() * 75),
-      splitAngle: -45 + Math.floor(Math.random() * 90),
-      portalSize: 38 + Math.floor(Math.random() * 32),
-      aiNote: undefined,
-    }));
+  const handleAddTextureLayer = (textureId: FusionTextureId) => {
+    if (doc.layers.length >= MAX_FUSION_LAYERS) {
+      onNotify(`Достигнут лимит: максимум ${MAX_FUSION_LAYERS} слоёв.`);
+      return;
+    }
+    const layer = createTextureLayer(textureId);
+    docHistory.set((prev) => addLayerToDoc(prev, layer));
+    setActiveLayerId(layer.id);
+    onNotify(`Добавлена текстура «${layer.name}».`);
   };
 
-  const handleAiRecipe = async () => {
-    setAiError(null);
-    setIsAiLoading(true);
-    try {
-      const selected = [primary, secondary, ...(accent ? [accent] : [])];
-      const payloadImages = await Promise.all(
-        selected.map(async (item) => {
-          const compact = await imageToCompactBase64(item.src, 1024, 0.82);
-          return {
-            id: item.id,
-            name: item.name,
-            base64: compact.base64,
-            mimeType: compact.mimeType,
-          };
+  const handleRemoveLayer = (layerId: string) => {
+    if (doc.layers.length <= 1) {
+      onNotify('На холсте должен оставаться хотя бы 1 слой.');
+      return;
+    }
+    docHistory.set((prev) => removeLayerFromDoc(prev, layerId));
+  };
+
+  const handleDuplicateLayer = (layerId: string) => {
+    const res = duplicateLayerInDoc(doc, layerId);
+    if (!res.duplicatedId) {
+      onNotify(`Нельзя добавить больше ${MAX_FUSION_LAYERS} слоёв.`);
+      return;
+    }
+    docHistory.set(res.doc);
+    setActiveLayerId(res.duplicatedId);
+  };
+
+  const handleMoveLayer = (layerId: string, dir: 'up' | 'down') => {
+    docHistory.set((prev) => moveLayerInDoc(prev, layerId, dir));
+  };
+
+  const handleApplyPreset = (presetId: FusionLayoutPresetId) => {
+    const sourceCovers = covers.length >= 2 ? covers : sharedPool;
+    if (sourceCovers.length === 0) return;
+    const next = applyFusionLayoutPreset(presetId, sourceCovers, doc.typography);
+    docHistory.set(next);
+    setActiveLayerId(next.layers[next.layers.length - 1]?.id ?? null);
+    setTool('move');
+  };
+
+  const handleTransferAiRefsToManual = (refs: AiFusionReferenceWeight[]) => {
+    const normalized = normalizeAiFusionWeights(refs);
+    const layers: FusionLayer[] = [];
+    normalized.forEach((item, idx) => {
+      const cov = coverMap.get(item.coverId);
+      if (!cov) return;
+      const blend: FusionBlendMode =
+        idx === 0
+          ? 'source-over'
+          : item.role === 'color-light'
+          ? 'soft-light'
+          : item.role === 'style-texture'
+          ? 'overlay'
+          : item.role === 'atmosphere'
+          ? 'screen'
+          : 'source-over';
+      layers.push(
+        createImageLayer(cov, {
+          blendMode: blend,
+          opacity: idx === 0 ? 100 : clampNumber(Math.round(item.percent * 1.4), 20, 90),
+          maskPreset:
+            idx > 0 && item.role === 'subject' ? 'radial-in' : 'none',
+          maskPosition: 48,
+          maskFeather: 32,
         })
       );
-      const result = await requestAiHybridRecipe({
-        images: payloadImages,
-        goal: goal.trim(),
-        metadata,
-      });
-      setConfig((prev) => ({
-        ...prev,
-        layout: result.layout,
-        blendMode: result.blendMode,
-        balance: result.balance,
-        feather: result.feather,
-        splitAngle: result.splitAngle,
-        portalSize: result.portalSize,
-        grain: result.grain,
-        contrast: result.contrast,
-        saturation: result.saturation,
-        vignette: result.vignette,
-        typographyPlacement:
-          prev.typographyPlacement === 'none' ? 'none' : result.typographyPlacement,
-        aiNote: result.aiNote,
-      }));
-      onNotify('ИИ подобрал оптимальный рецепт гибридной обложки.');
-    } catch (err) {
-      setAiError(
-        err instanceof Error ? err.message : 'Не удалось подобрать рецепт ИИ.'
+    });
+    if (layers.length === 0) return;
+    docHistory.set((prev) => ({ ...prev, layers }));
+    setActiveLayerId(layers[layers.length - 1].id);
+    setStudioMode('manual');
+    setInspectorTab('layers');
+    onNotify(
+      `Перенесено слоёв в Manual Fusion (локальный Canvas): ${layers.length}. Это ручная композиция, а не AI Fusion.`
+    );
+  };
+
+  // ── Direct canvas interactions: Move drag & Soft Mask Brush painting ───────
+
+  const stampBrushSegment = (
+    maskCanvas: HTMLCanvasElement,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    mode: 'brush-hide' | 'brush-reveal'
+  ) => {
+    const ctx = maskCanvas.getContext('2d');
+    if (!ctx) return;
+    const radius = Math.max(4, (brushSize / PREVIEW_SIZE) * MASK_CANVAS_SIZE * 0.5);
+    const soft = clampNumber(brushSoftness, 0, 100) / 100;
+    const innerR = radius * (1 - soft * 0.85);
+    const dist = Math.hypot(x1 - x0, y1 - y0);
+    const steps = Math.max(1, Math.ceil(dist / Math.max(2, radius * 0.25)));
+
+    ctx.save();
+    ctx.globalCompositeOperation =
+      mode === 'brush-hide' ? 'destination-out' : 'source-over';
+    for (let i = 0; i <= steps; i++) {
+      const f = i / steps;
+      const x = x0 + (x1 - x0) * f;
+      const y = y0 + (y1 - y0) * f;
+      const g = ctx.createRadialGradient(x, y, innerR, x, y, radius);
+      g.addColorStop(0, 'rgba(255,255,255,1)');
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  };
+
+  const handleStagePointerDown = async (
+    e: ReactPointerEvent<HTMLCanvasElement>
+  ) => {
+    if (!activeLayer || activeLayer.locked || !stageCanvasRef.current) return;
+    const canvas = stageCanvasRef.current;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    canvas.setPointerCapture(e.pointerId);
+
+    if (tool === 'move') {
+      dragStateRef.current = {
+        active: true,
+        mode: 'move',
+        layerId: activeLayer.id,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startOffsetX: activeLayer.offsetX,
+        startOffsetY: activeLayer.offsetY,
+        lastMaskX: 0,
+        lastMaskY: 0,
+        didMutate: false,
+      };
+      return;
+    }
+
+    // Prepare or hydrate 512x512 alpha mask canvas for brush painting
+    const maskC = createSolidWhiteMaskCanvas();
+    if (activeLayer.brushMaskDataUrl) {
+      try {
+        const img = await loadImage(activeLayer.brushMaskDataUrl);
+        const mCtx = maskC.getContext('2d');
+        if (mCtx) {
+          mCtx.clearRect(0, 0, MASK_CANVAS_SIZE, MASK_CANVAS_SIZE);
+          mCtx.drawImage(img, 0, 0, MASK_CANVAS_SIZE, MASK_CANVAS_SIZE);
+        }
+      } catch {
+        // Start from opaque white mask
+      }
+    }
+    activeMaskCanvasRef.current = maskC;
+    const mx = ((e.clientX - rect.left) / rect.width) * MASK_CANVAS_SIZE;
+    const my = ((e.clientY - rect.top) / rect.height) * MASK_CANVAS_SIZE;
+    stampBrushSegment(maskC, mx, my, mx, my, tool);
+    const dataUrl = maskC.toDataURL('image/png');
+    docHistory.replaceSilent((prev) =>
+      updateLayerInDoc(prev, activeLayer.id, { brushMaskDataUrl: dataUrl })
+    );
+
+    dragStateRef.current = {
+      active: true,
+      mode: tool,
+      layerId: activeLayer.id,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startOffsetX: activeLayer.offsetX,
+      startOffsetY: activeLayer.offsetY,
+      lastMaskX: mx,
+      lastMaskY: my,
+      didMutate: true,
+    };
+  };
+
+  const handleStagePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    const st = dragStateRef.current;
+    if (!st || !st.active || !stageCanvasRef.current) return;
+    const rect = stageCanvasRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    if (st.mode === 'move') {
+      const dxPct = ((e.clientX - st.startClientX) / rect.width) * 100;
+      const dyPct = ((e.clientY - st.startClientY) / rect.height) * 100;
+      const nx = Math.round(clampNumber(st.startOffsetX + dxPct, -100, 100));
+      const ny = Math.round(clampNumber(st.startOffsetY + dyPct, -100, 100));
+      st.didMutate = true;
+      docHistory.replaceSilent((prev) =>
+        updateLayerInDoc(prev, st.layerId, { offsetX: nx, offsetY: ny })
       );
-    } finally {
-      setIsAiLoading(false);
+      return;
+    }
+
+    const maskC = activeMaskCanvasRef.current;
+    if (!maskC) return;
+    const mx = ((e.clientX - rect.left) / rect.width) * MASK_CANVAS_SIZE;
+    const my = ((e.clientY - rect.top) / rect.height) * MASK_CANVAS_SIZE;
+    stampBrushSegment(maskC, st.lastMaskX, st.lastMaskY, mx, my, st.mode);
+    st.lastMaskX = mx;
+    st.lastMaskY = my;
+    st.didMutate = true;
+    const dataUrl = maskC.toDataURL('image/png');
+    docHistory.replaceSilent((prev) =>
+      updateLayerInDoc(prev, st.layerId, { brushMaskDataUrl: dataUrl })
+    );
+  };
+
+  const handleStagePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    const st = dragStateRef.current;
+    if (!st) return;
+    if (stageCanvasRef.current?.hasPointerCapture(e.pointerId)) {
+      stageCanvasRef.current.releasePointerCapture(e.pointerId);
+    }
+    if (st.didMutate) {
+      if (st.mode === 'move') {
+        const current = doc.layers.find((l) => l.id === st.layerId);
+        if (current) {
+          docHistory.set((prev) =>
+            updateLayerInDoc(prev, st.layerId, {
+              offsetX: current.offsetX,
+              offsetY: current.offsetY,
+            })
+          );
+        }
+      } else if (activeMaskCanvasRef.current) {
+        const finalUrl = activeMaskCanvasRef.current.toDataURL('image/png');
+        activeMaskCanvasRef.current.width = 0;
+        activeMaskCanvasRef.current.height = 0;
+        activeMaskCanvasRef.current = null;
+        docHistory.set((prev) =>
+          updateLayerInDoc(prev, st.layerId, { brushMaskDataUrl: finalUrl })
+        );
+      }
+    }
+    dragStateRef.current = null;
+  };
+
+  const handleInvertBrushMask = async () => {
+    if (!activeLayer?.brushMaskDataUrl) return;
+    try {
+      const inverted = await invertMaskDataUrl(activeLayer.brushMaskDataUrl);
+      handleUpdateActiveLayer({ brushMaskDataUrl: inverted });
+      onNotify('Кисть-маска инвертирована.');
+    } catch {
+      onNotify('Не удалось инвертировать маску.');
     }
   };
 
-  const handleSave = async () => {
+  const handleClearBrushMask = () => {
+    if (!activeLayer) return;
+    handleUpdateActiveLayer({ brushMaskDataUrl: null });
+    onNotify('Кисть-маска слоя очищена.');
+  };
+
+  // ── Save & Export 3000x3000 ────────────────────────────────────────────────
+
+  const handleSaveManualToProject = async () => {
+    if (doc.layers.length === 0) return;
     setIsSaving(true);
+    const out = document.createElement('canvas');
     try {
-      const offscreen = document.createElement('canvas');
-      await renderHybridCover(
-        offscreen,
-        { primary: primary.src, secondary: secondary.src, accent: accent?.src ?? null },
-        config,
-        metadata,
-        1500
+      await renderFusionDocument(out, doc, coverSrcMap, metadata, saveSize, {
+        loadedImageCache: imageCacheRef.current,
+      });
+      const dataUrl =
+        exportFormat === 'png'
+          ? out.toDataURL('image/png')
+          : out.toDataURL('image/jpeg', 0.94);
+
+      const usedCoverIds = Array.from(
+        new Set(
+          doc.layers
+            .filter((l) => l.visible && l.kind === 'image' && l.coverId)
+            .map((l) => l.coverId!)
+        )
       );
-      const dataUrl = offscreen.toDataURL('image/jpeg', 0.92);
-      const isTextFree =
-        config.typographyPlacement === 'none' ||
-        (!config.includeArtist && !config.includeTitle) ||
-        !safeLines.combined;
-      const lines: string[] = [];
-      if (!isTextFree) {
-        if (config.includeArtist && safeLines.artistLine) lines.push(safeLines.artistLine);
-        if (config.includeTitle && safeLines.titleLine) lines.push(safeLines.titleLine);
-      }
-      const name = `hybrid_${config.layout}_${Date.now().toString().slice(-4)}.jpg`;
-      const parentIds = [primary.id, secondary.id, ...(accent ? [accent.id] : [])];
-      const weightLabel = accent
-        ? `A ${weights.a}% / B ${weights.b}% / C ${weights.c}%`
-        : `A ${weights.a}% / B ${weights.b}%`;
-      const snapshot: HybridConfig = {
-        ...config,
-        primaryId: primary.id,
-        secondaryId: secondary.id,
-        accentId: accent?.id ?? null,
-      };
-      const trackingPx =
-        (config.textTrackingEm ?? 0) > 0.03
-          ? Math.round((config.textTrackingEm ?? 0) * 100) / 10
-          : 0;
-      const minLayerDim = Math.min(
-        primary.upscaledFrom?.sourceWidth ?? primary.sourceSize ?? primary.metrics?.width ?? 1500,
-        secondary.upscaledFrom?.sourceWidth ?? secondary.sourceSize ?? secondary.metrics?.width ?? 1500
-      );
-      await onSaveHybrid({
+      const nativeDims = usedCoverIds
+        .map((id) => coverMap.get(id)?.metrics?.width ?? coverMap.get(id)?.sourceSize)
+        .filter((n): n is number => typeof n === 'number' && n > 0);
+      const sourceSize =
+        nativeDims.length > 0 ? Math.min(...nativeDims) : saveSize;
+
+      const lines = buildCompliantCoverLines(metadata);
+      const hasText =
+        doc.applyTypography && doc.typography.typographyPlacement !== 'none';
+      const coverText = hasText
+        ? [
+            doc.typography.includeArtist ? lines.artistLine : '',
+            doc.typography.includeTitle ? lines.titleLine : '',
+          ]
+            .filter(Boolean)
+            .join(' — ')
+        : '';
+
+      const layerSummary = doc.layers
+        .filter((l) => l.visible)
+        .map((l) => `${l.name} (${l.blendMode}, ${l.opacity}%)`)
+        .join(' + ');
+
+      const compatCfg = fusionDocumentToCompatHybridConfig(doc);
+      const ext = exportFormat === 'png' ? 'png' : 'jpg';
+      const name = `fusion_${doc.layers.length}L_${saveSize}.${ext}`;
+      const createdId = await onSaveHybrid({
         name,
         dataUrl,
-        prompt: `Гибрид (${config.layout}, ${weightLabel}): ${primary.name} + ${secondary.name}${accent ? ` + ${accent.name}` : ''}`,
-        coverText: lines.join('\n'),
-        textFree: isTextFree,
-        letterSpacingPx: trackingPx,
-        sourceSize: minLayerDim < 1500 ? minLayerDim : undefined,
-        parentIds,
+        prompt: `Manual Fusion (${doc.layers.length} сл.): ${layerSummary}`,
+        coverText,
+        textFree: !hasText,
+        letterSpacingPx: 0,
+        sourceSize,
+        parentIds: usedCoverIds,
         generationMode: 'hybrid',
-        hybridConfig: snapshot,
-        hybridSnapshot: snapshot,
+        hybridConfig: compatCfg,
+        hybridSnapshot: compatCfg,
       });
-      onNotify(`Гибрид «${name}» добавлен в медиатеку с рецептом и историей родителей.`);
+      if (typeof createdId === 'string') {
+        setLastSavedIds((prev) => [createdId, ...prev].slice(0, 6));
+      }
+      onNotify(
+        `Композиция «${name}» (${saveSize}×${saveSize} sRGB) сохранена в проект.`
+      );
     } catch {
-      onNotify('Ошибка при сохранении гибридной обложки.');
+      onNotify('Не удалось сохранить многослойную композицию.');
     } finally {
+      out.width = 0;
+      out.height = 0;
       setIsSaving(false);
     }
   };
 
-  const handleRunNeuralBlend = async () => {
-    setNeuralError(null);
-    setNeuralLoading(true);
-    try {
-      const chosen = [primary, secondary, ...(accent ? [accent] : [])];
-      const payloadImages = await Promise.all(
-        chosen.map(async (item) => {
-          const compact = await imageToCompactBase64(item.src, 1024, 0.85);
-          return {
-            id: item.id,
-            name: item.name,
-            base64: compact.base64,
-            mimeType: compact.mimeType,
-          };
-        })
-      );
-      const res = await requestNeuralBlend({
-        images: payloadImages,
-        balance: config.balance,
-        goal: neuralGoal.trim(),
-        mode: neuralMode,
-        transferMode: neuralTransferMode,
-      });
-      setNeuralResult(res);
-      onNotify(
-        `Нейрослияние готово (${res.items.length} вар., провайдер: ${res.provider}).`
-      );
-    } catch (err) {
-      if (err instanceof NeuralBlendError) {
-        if (err.retryAfterSec > 0) setNeuralCooldownSec(err.retryAfterSec);
-        setNeuralError(err.message);
-      } else {
-        setNeuralError(
-          err instanceof Error ? err.message : 'Не удалось выполнить нейрослияние.'
-        );
-      }
-    } finally {
-      setNeuralLoading(false);
-    }
-  };
-
-  const handleSaveNeuralItem = async (item: NeuralBlendResultItem, idx: number) => {
-    setSavingNeuralIdx(idx);
-    try {
-      const parentIds = [primary.id, secondary.id, ...(accent ? [accent.id] : [])];
-      const nativeDim = Math.min(item.width || 1024, item.height || 1024);
-      const name = `neural_${item.balance}pct_${Date.now().toString().slice(-4)}.jpg`;
-      await onSaveHybrid({
-        name,
-        dataUrl: item.dataUrl,
-        prompt: `Нейрослияние (${item.label}, ${item.provider}): ${primary.name} + ${secondary.name}${accent ? ` + ${accent.name}` : ''}. ${neuralGoal.trim()}`,
-        coverText: '',
-        textFree: true,
-        sourceSize: nativeDim,
-        parentIds,
-        generationMode: 'neural-blend',
-        hybridConfig: {
-          ...config,
-          primaryId: primary.id,
-          secondaryId: secondary.id,
-          accentId: accent?.id ?? null,
-          balance: item.balance,
-        },
-      });
-      onNotify(`Нейрослияние «${name}» сохранено в медиатеку и проверено локально.`);
-    } catch {
-      onNotify('Не удалось сохранить результат нейрослияния.');
-    } finally {
-      setSavingNeuralIdx(null);
-    }
-  };
-
-  const handleExport = async () => {
+  const handleExportMaster3000 = async () => {
+    if (doc.layers.length === 0) return;
     setIsExporting(true);
+    const out = document.createElement('canvas');
     try {
-      const master = document.createElement('canvas');
-      await renderHybridCover(
-        master,
-        { primary: primary.src, secondary: secondary.src, accent: accent?.src ?? null },
-        config,
-        metadata,
-        3000
-      );
-      const baseName = [metadata.mainArtists.split(',')[0], metadata.releaseTitle, 'hybrid']
-        .filter(Boolean)
-        .join('_');
+      await renderFusionDocument(out, doc, coverSrcMap, metadata, 3000, {
+        loadedImageCache: imageCacheRef.current,
+      });
+      const baseName =
+        [metadata.mainArtists.split(',')[0], metadata.releaseTitle, 'fusion']
+          .filter(Boolean)
+          .join('_') || 'sleeve_fusion';
       const res =
         exportFormat === 'png'
-          ? await downloadCanvasAsPng(master, baseName)
-          : await downloadCanvasAsJpg(master, baseName, 0.94);
-      const minLayerSize = Math.min(
-        primary.metrics?.width ?? 3000,
-        primary.metrics?.height ?? 3000,
-        secondary.metrics?.width ?? 3000,
-        secondary.metrics?.height ?? 3000
-      );
-      const upscaleSuffix =
-        minLayerSize < 3000 ? ` · апскейл со слоя ${minLayerSize}px` : '';
+          ? await downloadCanvasAsPng(out, baseName)
+          : await downloadCanvasAsJpg(out, baseName, 0.94);
       onNotify(
-        `Экспортирован гибрид ${res.width}×${res.height} RGB ${exportFormat.toUpperCase()} (${formatBytes(res.sizeBytes)}${upscaleSuffix}).`
+        `Скачан мастер Fusion ${res.width}×${res.height} sRGB ${exportFormat.toUpperCase()} (${formatBytes(res.sizeBytes)}).`
       );
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Ошибка экспорта 3000×3000.'
-      );
+    } catch {
+      onNotify('Ошибка при экспорте 3000×3000.');
     } finally {
+      out.width = 0;
+      out.height = 0;
       setIsExporting(false);
     }
   };
 
-  const handleToggleMorphMatrix = async () => {
-    if (morphMatrix.length > 0) {
-      setMorphMatrix([]);
-      return;
-    }
-    setMorphLoading(true);
-    try {
-      const samples = await generateCanvasMorphSamples(
-        { primary: primary.src, secondary: secondary.src, accent: accent?.src ?? null },
-        config,
-        metadata,
-        'matrix-3x3',
-        200
-      );
-      setMorphMatrix(samples);
-    } catch {
-      onNotify('Не удалось построить 3×3 матрицу морфинга.');
-    } finally {
-      setMorphLoading(false);
+  const handleCompareLatest = () => {
+    if (!onSendToCompare) return;
+    const usedIds = doc.layers
+      .filter((l) => l.kind === 'image' && l.coverId)
+      .map((l) => l.coverId!);
+    const list = Array.from(new Set([...lastSavedIds, ...usedIds])).slice(0, 4);
+    if (list.length >= 2) {
+      onSendToCompare(list);
     }
   };
 
-  const handleSaveMorphCornerCompare = async () => {
-    if (morphMatrix.length < 3 || !onSendToCompare) return;
-    setMorphSaving(true);
-    try {
-      // Save 3 diagonal steps (20/20, 50/50, 80/80) cleanly into library and send to Compare
-      const picks = [morphMatrix[0], morphMatrix[4], morphMatrix[8]].filter(Boolean);
-      const savedIds: string[] = [];
-      const tempCanvas = document.createElement('canvas');
-      for (const p of picks) {
-        const stepCfg: HybridConfig = {
-          ...config,
-          balance: p.balance,
-          colorWeight: p.colorWeight,
-        };
-        await renderHybridCover(
-          tempCanvas,
-          { primary: primary.src, secondary: secondary.src, accent: accent?.src ?? null },
-          stepCfg,
-          metadata,
-          1024
-        );
-        const dataUrl = tempCanvas.toDataURL('image/jpeg', 0.92);
-        const createdId = await onSaveHybrid({
-          name: `morph_${p.balance}_${p.colorWeight}.jpg`,
-          dataUrl,
-          prompt: `Morph ${config.layout} (${p.label}): ${primary.name} + ${secondary.name}`,
-          coverText: '',
-          textFree: config.typographyPlacement === 'none',
-          sourceSize: 1024,
-          parentIds: [primary.id, secondary.id, ...(accent ? [accent.id] : [])],
-          generationMode: 'hybrid',
-          hybridConfig: stepCfg,
-          hybridSnapshot: stepCfg,
-        });
-        if (typeof createdId === 'string') savedIds.push(createdId);
-      }
-      tempCanvas.width = 0;
-      tempCanvas.height = 0;
-      if (savedIds.length >= 2) {
-        onSendToCompare(savedIds);
-        onNotify(`Сохранены ${savedIds.length} шага морфинга и открыты в «Выборе».`);
-      }
-    } finally {
-      setMorphSaving(false);
-    }
-  };
+  const pickerCovers = pickerScope === 'project' ? covers : sharedPool;
+  const visibleLayersDesc = useMemo(
+    () => [...doc.layers].reverse(),
+    [doc.layers]
+  );
+
+  // Empty state if literally zero covers across project AND entire library
+  if (sharedPool.length === 0) {
+    return (
+      <div className="max-w-[1160px] mx-auto py-14">
+        <div className="bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg p-10 text-center space-y-4">
+          <h1 className="text-[22px] font-bold text-[#0F1419]">Fusion Studio</h1>
+          <p className="text-[13px] text-[#536471] max-w-md mx-auto">
+            Загрузите минимум 2 изображения (или создайте концепции в «Генераторе»), чтобы объединять от 2 до 10 слоёв, запускать AI Fusion и строить серии переходов Morph.
+          </p>
+          <button
+            type="button"
+            onClick={onTriggerUpload}
+            className="inline-flex items-center gap-2 h-10 px-5 bg-[#0F1419] hover:bg-[#1F2937] text-white text-[13px] font-medium rounded-md cursor-pointer"
+          >
+            <Upload className="w-4 h-4" aria-hidden="true" />
+            <span>Загрузить изображения</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div ref={rootRef} className="max-w-[1160px] mx-auto space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+    <div ref={rootRef} className="max-w-[1160px] mx-auto space-y-5">
+      {/* Header row with inline 3-mode switcher & Undo/Redo */}
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-3">
         <div>
-          <h1 className="text-[26px] sm:text-[30px] font-bold tracking-[-0.03em] text-[#0F1419]">
-            Гибридная студия
+          <h1 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.03em] text-[#0F1419]">
+            Fusion Studio
           </h1>
-          <p className="text-[14px] text-[#536471] mt-1">
-            Объединяйте 2–3 картинки в цельную обложку 1:1 full-bleed: маски яркости, частоты, шумовой переход, кисть и ИИ-нейрослияние.
+          <p className="text-[13px] text-[#536471] mt-0.5">
+            Многослойный композитор (2–10 слоёв с масками и кистями), реальный AI Fusion и Morph Studio.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {studioMode === 'canvas' && (
-            <div className="inline-flex items-center rounded-md border border-[#DFE3E8] bg-[#FFFFFF] overflow-hidden">
+
+        <div className="flex flex-wrap xl:flex-nowrap items-center gap-2 self-start md:self-end shrink-0">
+          <div
+            role="group"
+            aria-label="Режим Fusion Studio"
+            className="inline-flex items-center gap-1 p-1 bg-[#FFFFFF] border border-[#DFE3E8] rounded-md"
+          >
+            {(
+              [
+                { id: 'manual', label: 'Manual Fusion', icon: Layers },
+                { id: 'ai-fusion', label: 'AI Fusion', icon: Sparkles },
+                { id: 'morph', label: 'Morph Studio', icon: GitCompare },
+              ] as const
+            ).map((m) => {
+              const Icon = m.icon;
+              const active = studioMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-testid={`fusion-mode-${m.id}`}
+                  aria-pressed={active}
+                  onClick={() => setStudioMode(m.id)}
+                  className={`inline-flex items-center gap-1.5 h-7 px-2.5 text-[12px] font-medium rounded-[4px] whitespace-nowrap cursor-pointer ${
+                    active
+                      ? m.id === 'ai-fusion'
+                        ? 'bg-[#1D4ED8] text-white'
+                        : 'bg-[#0F1419] text-white'
+                      : 'text-[#536471] hover:text-[#0F1419]'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{m.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {studioMode === 'manual' && (
+            <div className="inline-flex items-center bg-[#FFFFFF] border border-[#DFE3E8] rounded-md overflow-hidden">
               <button
                 type="button"
                 data-testid="hybrid-undo-btn"
-                onClick={configHistory.undo}
-                disabled={!configHistory.canUndo}
+                onClick={docHistory.undo}
+                disabled={!docHistory.canUndo}
                 title="Отменить (Ctrl+Z)"
-                aria-label="Отменить изменение гибрида"
-                className="h-9 w-8 inline-flex items-center justify-center text-[#0F1419] hover:bg-[#EFF1F4] disabled:opacity-35 cursor-pointer"
+                aria-label="Отменить действие"
+                className="w-9 h-9 inline-flex items-center justify-center text-[#536471] hover:text-[#0F1419] hover:bg-[#F5F6F8] disabled:opacity-35 cursor-pointer border-r border-[#DFE3E8]"
               >
-                <Undo2 className="w-3.5 h-3.5" />
+                <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
               <button
                 type="button"
                 data-testid="hybrid-redo-btn"
-                onClick={configHistory.redo}
-                disabled={!configHistory.canRedo}
+                onClick={docHistory.redo}
+                disabled={!docHistory.canRedo}
                 title="Повторить (Ctrl+Shift+Z)"
-                aria-label="Повторить изменение гибрида"
-                className="h-9 w-8 inline-flex items-center justify-center border-l border-[#DFE3E8] text-[#0F1419] hover:bg-[#EFF1F4] disabled:opacity-35 cursor-pointer"
+                aria-label="Повторить действие"
+                className="w-9 h-9 inline-flex items-center justify-center text-[#536471] hover:text-[#0F1419] hover:bg-[#F5F6F8] disabled:opacity-35 cursor-pointer"
               >
-                <Redo2 className="w-3.5 h-3.5" />
+                <Redo2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
-          )}
-
-          <div
-            role="group"
-            aria-label="Режим гибридной студии"
-            className="inline-flex items-center gap-1 p-1 bg-[#FFFFFF] border border-[#DFE3E8] rounded-md"
-          >
-            <button
-              type="button"
-              aria-pressed={studioMode === 'canvas'}
-              onClick={() => setStudioMode('canvas')}
-              className={`inline-flex items-center gap-1.5 h-7 px-2.5 text-[12px] font-medium rounded-[4px] cursor-pointer whitespace-nowrap ${
-                studioMode === 'canvas'
-                  ? 'bg-[#0F1419] text-white'
-                  : 'text-[#536471] hover:text-[#0F1419]'
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Canvas-гибрид</span>
-            </button>
-            <button
-              type="button"
-              data-testid="hybrid-neural-tab"
-              aria-pressed={studioMode === 'neural'}
-              onClick={() => setStudioMode('neural')}
-              className={`inline-flex items-center gap-1.5 h-7 px-2.5 text-[12px] font-medium rounded-[4px] cursor-pointer whitespace-nowrap ${
-                studioMode === 'neural'
-                  ? 'bg-[#1D4ED8] text-white'
-                  : 'text-[#536471] hover:text-[#0F1419]'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Нейрослияние</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleSwap}
-            className="inline-flex items-center gap-1.5 h-9 px-3 bg-[#FFFFFF] hover:bg-[#EFF1F4] border border-[#DFE3E8] text-[12px] font-medium text-[#0F1419] rounded-md whitespace-nowrap cursor-pointer"
-          >
-            <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>A ↔ B</span>
-          </button>
-          {studioMode === 'canvas' && (
-            <button
-              type="button"
-              onClick={handleRandomMix}
-              className="inline-flex items-center gap-1.5 h-9 px-3 bg-[#FFFFFF] hover:bg-[#EFF1F4] border border-[#DFE3E8] text-[12px] font-medium text-[#0F1419] rounded-md whitespace-nowrap cursor-pointer"
-            >
-              <Shuffle className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Случайный микс</span>
-            </button>
           )}
         </div>
       </div>
 
-      {/* Offline smart pair recommendations */}
-      {pairSuggestions.length > 0 && (
-        <div
-          data-testid="pair-suggestions-bar"
-          className="flex flex-wrap items-center gap-2 text-[12px]"
-        >
-          <span className="text-[#536471] font-medium whitespace-nowrap">
-            Лучшие пары:
-          </span>
-          {pairSuggestions.map((s) => {
-            const cA = covers.find((x) => x.id === s.primaryId);
-            const cB = covers.find((x) => x.id === s.secondaryId);
-            if (!cA || !cB) return null;
-            const active = primary.id === cA.id && secondary.id === cB.id;
-            return (
-              <button
-                key={`${s.primaryId}-${s.secondaryId}`}
-                type="button"
-                title={s.reason}
-                onClick={() => {
-                  setConfig((prev) => ({
-                    ...prev,
-                    primaryId: cA.id,
-                    secondaryId: cB.id,
-                    layout: s.recommendedLayout,
-                    blendMode: s.recommendedBlendMode,
-                    balance: s.recommendedBalance,
-                  }));
-                  setMorphMatrix([]);
-                  onNotify(`Пара «${cA.name}» + «${cB.name}»: ${s.reason}.`);
-                }}
-                className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-[11px] cursor-pointer ${
-                  active
-                    ? 'bg-[#FFFFFF] border-[#0F1419] text-[#0F1419] font-medium'
-                    : 'bg-[#FFFFFF] border-[#DFE3E8] text-[#536471] hover:text-[#0F1419] hover:border-[#0F1419]/50'
-                }`}
-              >
-                <span className="truncate max-w-[96px]">{cA.name.replace(/\.\w+$/, '')}</span>
-                <span aria-hidden="true">+</span>
-                <span className="truncate max-w-[96px]">{cB.name.replace(/\.\w+$/, '')}</span>
-                <span className="font-mono text-[10px] text-[#1D4ED8] tabular-nums">
-                  {s.score}%
-                </span>
-              </button>
-            );
-          })}
-        </div>
+      {/* Mode 2: AI Fusion */}
+      {studioMode === 'ai-fusion' && (
+        <AiFusionPanel
+          projectCovers={covers}
+          allCovers={sharedPool}
+          metadata={metadata}
+          aiConfigured={aiConfigured}
+          onSaveResult={onSaveHybrid}
+          onSendToCompare={onSendToCompare}
+          onTransferToManual={handleTransferAiRefsToManual}
+          onNotify={onNotify}
+        />
       )}
 
-      {/* Neural Blend Mode */}
-      {studioMode === 'neural' && (
-        <section
-          data-testid="neural-blend-panel"
-          className="bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg p-5 sm:p-6 space-y-5"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-4 border-b border-[#DFE3E8]">
-            <div>
-              <h2 className="text-[16px] font-semibold text-[#0F1419]">
-                Нейрослияние (генерация варианта «между» референсами)
-              </h2>
-              <p className="text-[13px] text-[#536471] mt-0.5 leading-relaxed">
-                ИИ объединяет сюжет, свет и палитру выбранных обложек в новую цельную картинку 1:1.
-                Основной канал — серверный Gemini image, резерв — Pollinations Kontext (при публичном APP_URL).
-              </p>
-            </div>
-            <div className="inline-flex items-center gap-1 p-1 bg-[#F5F6F8] rounded-md shrink-0">
-              <button
-                type="button"
-                aria-pressed={neuralMode === 'single'}
-                onClick={() => setNeuralMode('single')}
-                className={`h-7 px-2.5 text-[12px] font-medium rounded-[4px] cursor-pointer whitespace-nowrap ${
-                  neuralMode === 'single'
-                    ? 'bg-[#FFFFFF] text-[#0F1419] shadow-xs'
-                    : 'text-[#536471] hover:text-[#0F1419]'
-                }`}
-              >
-                Одиночное
-              </button>
-              <button
-                type="button"
-                aria-pressed={neuralMode === 'series'}
-                onClick={() => setNeuralMode('series')}
-                className={`h-7 px-2.5 text-[12px] font-medium rounded-[4px] cursor-pointer whitespace-nowrap ${
-                  neuralMode === 'series'
-                    ? 'bg-[#FFFFFF] text-[#0F1419] shadow-xs'
-                    : 'text-[#536471] hover:text-[#0F1419]'
-                }`}
-              >
-                Серия 25 / 50 / 75%
-              </button>
-            </div>
-          </div>
+      {/* Mode 3: Morph Studio */}
+      {studioMode === 'morph' && (
+        <MorphStudioPanel
+          covers={covers}
+          allCovers={sharedPool}
+          aiConfigured={aiConfigured}
+          onSaveFrame={onSaveHybrid}
+          onSendToCompare={onSendToCompare}
+          onNotify={onNotify}
+        />
+      )}
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="space-y-1.5">
-              <label htmlFor="neural-layer-a" className="text-[12px] font-medium text-[#536471] block">
-                Референс A
-              </label>
-              <div className="flex items-center gap-2">
-                <div className="w-11 h-11 rounded-[4px] overflow-hidden shrink-0 bg-[#14171C]">
-                  <SafeImage src={primary.src} alt={primary.name} className="w-full h-full object-cover" />
-                </div>
-                <select
-                  id="neural-layer-a"
-                  value={primary.id}
-                  onChange={(e) => setConfig((prev) => ({ ...prev, primaryId: e.target.value }))}
-                  className="flex-1 min-w-0 h-10 px-2.5 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md cursor-pointer"
-                >
-                  {covers.map((c) => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </select>
-              </div>
+      {/* Mode 1: Manual Fusion (2–10 layer compositor) */}
+      {studioMode === 'manual' && (
+        <>
+          {/* Quick Layout Presets strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-[#536471] mr-1 whitespace-nowrap">
+                Быстрая схема:
+              </span>
+              {FUSION_LAYOUT_PRESETS.map((preset) => {
+                const enabled =
+                  (covers.length >= 2 ? covers.length : sharedPool.length) >=
+                  Math.min(preset.minCovers, 2);
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    data-testid={`fusion-preset-${preset.id}`}
+                    disabled={!enabled}
+                    onClick={() => handleApplyPreset(preset.id)}
+                    className="h-7 px-2.5 text-[11px] font-medium text-[#0F1419] bg-[#F5F6F8] hover:bg-[#EFF1F4] border border-[#DFE3E8] rounded whitespace-nowrap cursor-pointer disabled:opacity-40"
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
             </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="neural-layer-b" className="text-[12px] font-medium text-[#536471] block">
-                Референс B
-              </label>
-              <div className="flex items-center gap-2">
-                <div className="w-11 h-11 rounded-[4px] overflow-hidden shrink-0 bg-[#14171C]">
-                  <SafeImage src={secondary.src} alt={secondary.name} className="w-full h-full object-cover" />
-                </div>
-                <select
-                  id="neural-layer-b"
-                  value={secondary.id}
-                  onChange={(e) => setConfig((prev) => ({ ...prev, secondaryId: e.target.value }))}
-                  className="flex-1 min-w-0 h-10 px-2.5 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md cursor-pointer"
-                >
-                  {covers.map((c) => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="neural-layer-c" className="text-[12px] font-medium text-[#536471] block">
-                Референс C (опционально)
-              </label>
-              <select
-                id="neural-layer-c"
-                value={accent?.id ?? ''}
-                onChange={(e) => setConfig((prev) => ({ ...prev, accentId: e.target.value || null }))}
-                className="w-full h-10 px-2.5 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md cursor-pointer"
-              >
-                <option value="">Только A и B</option>
-                {covers.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Neural transfer direction presets */}
-          <div className="space-y-1.5">
-            <span className="text-[12px] font-medium text-[#536471] block">
-              Тип переноса между референсами
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {TRANSFER_MODE_OPTIONS.map((tm) => (
-                <button
-                  key={tm.id}
-                  type="button"
-                  data-testid={`neural-transfer-${tm.id}`}
-                  aria-pressed={neuralTransferMode === tm.id}
-                  title={tm.hint}
-                  onClick={() => setNeuralTransferMode(tm.id)}
-                  className={`h-8 px-3 text-[12px] font-medium rounded-md border cursor-pointer ${
-                    neuralTransferMode === tm.id
-                      ? 'bg-[#0F1419] text-white border-[#0F1419]'
-                      : 'bg-[#F5F6F8] text-[#536471] border-[#DFE3E8] hover:text-[#0F1419]'
-                  }`}
-                >
-                  {tm.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {neuralMode === 'single' && (
-            <label className="block space-y-1 max-w-md">
-              <div className="flex justify-between text-[12px] text-[#536471] tabular-nums">
-                <span>Баланс A ↔ B (влияние B)</span>
-                <span className="font-mono text-[#0F1419]">
-                  A {100 - config.balance}% / B {config.balance}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={config.balance}
-                onChange={(e) => setConfig((prev) => ({ ...prev, balance: Number(e.target.value) }))}
-                className="w-full accent-[#1D4ED8]"
-              />
-            </label>
-          )}
-
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <input
-              type="text"
-              aria-label="Задача для нейрослияния"
-              value={neuralGoal}
-              onChange={(e) => setNeuralGoal(e.target.value)}
-              placeholder="Опишите, что взять от A, а что от B (например: силуэт от A, закатный свет от B)"
-              className="flex-1 h-10 px-3 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md focus:bg-white"
-            />
             <button
               type="button"
-              data-testid="run-neural-blend-btn"
-              onClick={() => void handleRunNeuralBlend()}
-              disabled={neuralLoading || neuralCooldownSec > 0}
-              className="inline-flex items-center justify-center gap-2 h-10 px-5 bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 text-white text-[13px] font-semibold rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => {
+                const fresh = createInitialFusionDocument(
+                  covers.length > 0 ? covers : sharedPool,
+                  projectTypography
+                );
+                docHistory.set(fresh);
+                setActiveLayerId(fresh.layers[fresh.layers.length - 1]?.id ?? null);
+                setTool('move');
+              }}
+              className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium text-[#536471] hover:text-[#0F1419] cursor-pointer whitespace-nowrap"
             >
-              {neuralLoading ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Sparkles className="w-4 h-4" aria-hidden="true" />
-              )}
-              <span>
-                {neuralLoading
-                  ? 'Сливаем референсы…'
-                  : neuralCooldownSec > 0
-                  ? `Повтор через ${neuralCooldownSec}с`
-                  : neuralMode === 'series'
-                  ? 'Создать 25 / 50 / 75%'
-                  : 'Запустить нейрослияние'}
-              </span>
+              <RotateCcw className="w-3 h-3" aria-hidden="true" />
+              <span>Сбросить</span>
             </button>
           </div>
 
-          {neuralError && (
-            <div
-              role="alert"
-              data-testid="neural-blend-error"
-              className="p-4 bg-[#F5F6F8] border border-[#DC2626]/35 rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-            >
-              <div className="space-y-1 text-[13px]">
-                <p className="font-medium text-[#DC2626]">{neuralError}</p>
-                <p className="text-[12px] text-[#536471]">
-                  Выбранная пара A / B и баланс ({config.balance}%) сохранены — можно сразу собрать гибрид локально без ключа и без сети.
-                </p>
-              </div>
-              <button
-                type="button"
-                data-testid="fallback-to-canvas-btn"
-                onClick={() => setStudioMode('canvas')}
-                className="inline-flex items-center gap-1.5 h-9 px-3.5 bg-[#0F1419] hover:bg-[#1F2937] text-white text-[12px] font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Layers className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Открыть в canvas-гибриде</span>
-              </button>
-            </div>
-          )}
-
-          {neuralResult && neuralResult.items.length > 0 && (
-            <div className="space-y-3 pt-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#536471]">
-                <span className="font-semibold text-[#0F1419]">
-                  Результат · {neuralResult.provider}
-                  {neuralResult.usedFallback ? ' (резервный канал)' : ''}
-                </span>
-                <span>При сохранении запишутся parentIds и запустится локальный анализ правил</span>
-              </div>
-              <div
-                className={`grid gap-4 ${
-                  neuralResult.items.length === 1
-                    ? 'grid-cols-1 max-w-[440px]'
-                    : 'grid-cols-1 sm:grid-cols-3'
-                }`}
-              >
-                {neuralResult.items.map((item, idx) => (
-                  <div
-                    key={`${item.balance}-${idx}`}
-                    className="border border-[#DFE3E8] rounded-md overflow-hidden bg-[#F5F6F8] flex flex-col"
-                  >
-                    <div className="aspect-square bg-[#11151C] overflow-hidden">
-                      <SafeImage
-                        src={item.dataUrl}
-                        alt={`Нейрослияние ${item.label}`}
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                    <div className="p-3 bg-[#FFFFFF] space-y-2 flex-1 flex flex-col justify-between">
-                      <div className="flex items-baseline justify-between gap-2 text-[12px]">
-                        <span className="font-semibold text-[#0F1419]">{item.label}</span>
-                        <span className="font-mono tabular-nums text-[#536471]">
-                          исходник {item.width}×{item.height}
-                        </span>
-                      </div>
-                      {item.hasProviderBadge && (
-                        <p className="text-[11px] text-[#B45309]">
-                          Проверьте нижний правый угол на подпись бесплатного сервиса (при необходимости обрежьте в «Анализе»).
-                        </p>
-                      )}
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_396px] gap-5 items-start">
+            {/* Left: Interactive Canvas Stage */}
+            <div className="bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg p-4 space-y-3.5 min-w-0">
+              {/* Tool strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  role="group"
+                  aria-label="Инструмент холста"
+                  className="inline-flex items-center gap-1 p-0.5 bg-[#F5F6F8] border border-[#DFE3E8] rounded-md"
+                >
+                  {(
+                    [
+                      { id: 'move', label: 'Сдвиг', icon: Move },
+                      { id: 'brush-hide', label: 'Стереть маской', icon: Eraser },
+                      { id: 'brush-reveal', label: 'Вернуть', icon: Paintbrush },
+                    ] as const
+                  ).map((t) => {
+                    const Icon = t.icon;
+                    const active = tool === t.id;
+                    return (
                       <button
+                        key={t.id}
                         type="button"
-                        disabled={savingNeuralIdx === idx}
-                        onClick={() => void handleSaveNeuralItem(item, idx)}
-                        className="w-full inline-flex items-center justify-center gap-1.5 h-9 px-3 bg-[#0F1419] hover:bg-[#1F2937] disabled:opacity-50 text-white text-[12px] font-medium rounded-md cursor-pointer"
+                        data-testid={`fusion-tool-${t.id}`}
+                        aria-pressed={active}
+                        onClick={() => setTool(t.id)}
+                        className={`inline-flex items-center gap-1.5 h-7 px-2.5 text-[11px] font-medium rounded whitespace-nowrap cursor-pointer ${
+                          active
+                            ? 'bg-[#0F1419] text-white'
+                            : 'text-[#536471] hover:text-[#0F1419]'
+                        }`}
                       >
-                        <BookmarkPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>{savingNeuralIdx === idx ? 'Сохранение…' : 'В медиатеку'}</span>
+                        <Icon className="w-3 h-3" aria-hidden="true" />
+                        <span>{t.label}</span>
                       </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
-      )}
+                    );
+                  })}
+                </div>
 
-      <div className={studioMode === 'canvas' ? 'grid grid-cols-1 md:grid-cols-[minmax(0,310px)_1fr] xl:grid-cols-[minmax(0,470px)_1fr] gap-6 xl:gap-8 items-start' : 'hidden'}>
-        {/* Left: Live 1:1 Hybrid Stage */}
-        <div className="space-y-4">
-          <div className="relative aspect-square w-full bg-[#11151C] rounded-md overflow-hidden border border-[#DFE3E8]">
-            <canvas
-              ref={canvasRef}
-              data-testid="hybrid-canvas"
-              onPointerDown={(e) => {
-                if (config.layout !== 'brush-mask') return;
-                paintingRef.current = true;
-                e.currentTarget.setPointerCapture(e.pointerId);
-                stampBrushAtEvent(e);
-              }}
-              onPointerMove={(e) => {
-                if (!paintingRef.current || config.layout !== 'brush-mask') return;
-                stampBrushAtEvent(e);
-              }}
-              onPointerUp={() => {
-                paintingRef.current = false;
-              }}
-              onPointerCancel={() => {
-                paintingRef.current = false;
-              }}
-              className={`w-full h-full block ${
-                config.layout === 'brush-mask' ? 'cursor-crosshair touch-none' : ''
-              }`}
-              aria-label={`Гибрид из ${primary.name} и ${secondary.name}`}
-            />
-            {config.layout === 'brush-mask' && (
-              <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-2.5 text-[11px] text-white bg-black/65 px-2.5 py-1 rounded text-center">
-                {brushMode === 'paint'
-                  ? 'Проведите по обложке, чтобы проявить слой B'
-                  : 'Ластик: проведите, чтобы вернуть слой A'}
-              </div>
-            )}
-          </div>
-
-          {/* 5-step intermediate "between A and B" spectrum strip + 3x3 Morph Matrix toggle */}
-          {spectrumThumbs.length > 0 && (
-            <div data-testid="hybrid-between-strip" className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#536471]">
-                <span className="font-medium text-[#0F1419]">
-                  Варианты «между» A и B
-                </span>
                 <div className="flex items-center gap-2">
-                  <span className="font-mono tabular-nums">
-                    A {weights.a}% · B {weights.b}%{accent ? ` · C ${weights.c}%` : ''}
+                  <span className="text-[11px] text-[#536471] truncate max-w-[160px]">
+                    {activeLayer ? `Слой: ${activeLayer.name}` : 'Нет слоя'}
                   </span>
                   <button
                     type="button"
-                    data-testid="toggle-morph-matrix-btn"
-                    onClick={() => void handleToggleMorphMatrix()}
-                    disabled={morphLoading}
-                    className={`inline-flex items-center gap-1 h-6 px-2 rounded border text-[10px] font-medium cursor-pointer ${
-                      morphMatrix.length > 0
+                    onClick={() => setShowSafeGrid((v) => !v)}
+                    aria-pressed={showSafeGrid}
+                    className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium rounded border whitespace-nowrap cursor-pointer ${
+                      showSafeGrid
                         ? 'bg-[#0F1419] text-white border-[#0F1419]'
-                        : 'bg-[#FFFFFF] text-[#0F1419] border-[#DFE3E8] hover:bg-[#EFF1F4]'
+                        : 'bg-[#FFFFFF] text-[#536471] border-[#DFE3E8] hover:text-[#0F1419]'
                     }`}
                   >
-                    {morphLoading ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <Grid3X3 className="w-3 h-3" />
-                    )}
-                    <span>{morphMatrix.length > 0 ? 'Скрыть 3×3' : 'Матрица 3×3'}</span>
+                    <Grid3X3 className="w-3 h-3" aria-hidden="true" />
+                    <span>10%</span>
                   </button>
                 </div>
               </div>
-              {morphMatrix.length > 0 && (
-                <div
-                  data-testid="morph-matrix-grid"
-                  className="p-2.5 bg-[#FFFFFF] border border-[#DFE3E8] rounded-md space-y-2"
-                >
-                  <div className="flex items-center justify-between text-[10px] text-[#536471]">
-                    <span>Ось X: форма (20/50/80%) · Ось Y: цвет (20/50/80%)</span>
-                    {onSendToCompare && (
-                      <button
-                        type="button"
-                        onClick={() => void handleSaveMorphCornerCompare()}
-                        disabled={morphSaving}
-                        className="inline-flex items-center gap-1 text-[#1D4ED8] hover:underline font-medium cursor-pointer"
-                      >
-                        <Scale className="w-3 h-3" />
-                        <span>{morphSaving ? 'Сохраняем…' : '3 шага в сравнение'}</span>
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {morphMatrix.map((cell) => (
-                      <button
-                        key={cell.id}
-                        type="button"
-                        onClick={() =>
-                          setConfig((prev) => ({
-                            ...prev,
-                            balance: cell.balance,
-                            colorWeight: cell.colorWeight,
-                          }))
-                        }
-                        className="rounded-[4px] overflow-hidden border border-[#DFE3E8] hover:border-[#0F1419] bg-[#F5F6F8] cursor-pointer text-center"
-                      >
-                        <div className="aspect-square w-full bg-[#14171C]">
-                          <img
-                            src={cell.dataUrl}
-                            alt={cell.label}
-                            className="w-full h-full object-cover"
-                          />
-                        </div>
-                        <div className="py-0.5 text-[9px] font-mono tabular-nums text-[#536471]">
-                          {cell.label}
-                        </div>
-                      </button>
-                    ))}
+
+              {/* Brush controls when mask painting */}
+              {tool !== 'move' && (
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-3 items-center px-3 py-2 bg-[#F5F6F8] border border-[#DFE3E8] rounded-md">
+                  <SliderRow
+                    label="Размер кисти"
+                    valueText={`${brushSize} px`}
+                    min={12}
+                    max={220}
+                    value={brushSize}
+                    onChange={setBrushSize}
+                  />
+                  <SliderRow
+                    label="Мягкость края"
+                    valueText={`${brushSoftness}%`}
+                    min={0}
+                    max={100}
+                    value={brushSoftness}
+                    onChange={setBrushSoftness}
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleInvertBrushMask()}
+                      disabled={!activeLayer?.brushMaskDataUrl}
+                      className="h-7 px-2 text-[11px] font-medium text-[#0F1419] bg-[#FFFFFF] border border-[#DFE3E8] rounded hover:bg-[#EFF1F4] disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                    >
+                      Инверт.
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearBrushMask}
+                      disabled={!activeLayer?.brushMaskDataUrl}
+                      className="h-7 px-2 text-[11px] font-medium text-[#DC2626] bg-[#FFFFFF] border border-[#DFE3E8] rounded hover:bg-[#DC2626]/10 disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                    >
+                      Очистить
+                    </button>
                   </div>
                 </div>
               )}
-              <div className="grid grid-cols-5 gap-1.5">
-                {spectrumThumbs.map((step, i) => {
-                  const isNear = Math.abs(config.balance - step.config.balance) <= 10;
-                  return (
+
+              {/* Square 1:1 Interactive Canvas */}
+              <div className="relative aspect-square w-full max-w-[640px] mx-auto rounded-md overflow-hidden bg-[#0E1116] border border-[#DFE3E8] select-none touch-none">
+                <canvas
+                  ref={stageCanvasRef}
+                  data-testid="fusion-canvas"
+                  width={PREVIEW_SIZE}
+                  height={PREVIEW_SIZE}
+                  onPointerDown={(e) => void handleStagePointerDown(e)}
+                  onPointerMove={handleStagePointerMove}
+                  onPointerUp={handleStagePointerUp}
+                  onPointerCancel={handleStagePointerUp}
+                  className={`w-full h-full block ${
+                    activeLayer?.locked
+                      ? 'cursor-not-allowed'
+                      : tool === 'move'
+                      ? 'cursor-grab active:cursor-grabbing'
+                      : 'cursor-crosshair'
+                  }`}
+                />
+                {showSafeGrid && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0"
+                  >
+                    <div className="absolute inset-[10%] border border-dashed border-white/70" />
+                    <div className="absolute inset-x-0 top-1/2 h-px bg-white/30" />
+                    <div className="absolute inset-y-0 left-1/2 w-px bg-white/30" />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#536471]">
+                <span>
+                  {activeLayer?.locked
+                    ? 'Слой заблокирован — снимите замок, чтобы двигать или рисовать маску.'
+                    : tool === 'move'
+                    ? 'Тяните прямо по холсту, чтобы переместить активный слой.'
+                    : tool === 'brush-hide'
+                    ? 'Ведите по холсту, чтобы мягко скрыть участки активного слоя.'
+                    : 'Ведите по холсту, чтобы вернуть скрытые участки активного слоя.'}
+                </span>
+                <span className="font-mono tabular-nums">
+                  1:1 sRGB · {doc.layers.length}/{MAX_FUSION_LAYERS} сл.
+                </span>
+              </div>
+
+              {/* Save / Export Action Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#DFE3E8]">
+                <div className="flex items-center gap-1.5">
+                  <div className="inline-flex border border-[#DFE3E8] rounded-md overflow-hidden">
                     <button
-                      key={i}
                       type="button"
-                      onClick={() =>
-                        setConfig((prev) => ({
-                          ...prev,
-                          balance: step.config.balance,
-                          colorWeight: step.config.colorWeight,
-                          portalSize: step.config.portalSize,
-                        }))
-                      }
-                      aria-label={`Промежуточный вариант ${step.label}`}
-                      className={`group rounded-[4px] overflow-hidden border text-center cursor-pointer bg-[#FFFFFF] ${
-                        isNear
-                          ? 'border-[#0F1419] ring-1 ring-[#0F1419]/20'
-                          : 'border-[#DFE3E8] hover:border-[#0F1419]/60'
+                      onClick={() => setExportFormat('jpg')}
+                      className={`h-9 px-2.5 text-[11px] font-medium cursor-pointer ${
+                        exportFormat === 'jpg'
+                          ? 'bg-[#0F1419] text-white'
+                          : 'bg-[#FFFFFF] text-[#536471]'
                       }`}
                     >
-                      <div className="aspect-square w-full bg-[#14171C] overflow-hidden">
-                        <img
-                          src={step.url}
-                          alt={`Смешивание ${step.label}`}
-                          className="w-full h-full object-cover"
+                      JPG
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('png')}
+                      className={`h-9 px-2.5 text-[11px] font-medium cursor-pointer ${
+                        exportFormat === 'png'
+                          ? 'bg-[#0F1419] text-white'
+                          : 'bg-[#FFFFFF] text-[#536471]'
+                      }`}
+                    >
+                      PNG
+                    </button>
+                  </div>
+
+                  <select
+                    aria-label="Разрешение сохранения в проект"
+                    value={saveSize}
+                    onChange={(e) =>
+                      setSaveSize(Number(e.target.value) === 3000 ? 3000 : 1500)
+                    }
+                    className="h-9 px-2 text-[11px] font-mono tabular-nums bg-[#F5F6F8] border border-[#DFE3E8] rounded-md text-[#0F1419] cursor-pointer"
+                  >
+                    <option value={1500}>1500px</option>
+                    <option value={3000}>3000px</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {onSendToCompare && (
+                    <button
+                      type="button"
+                      onClick={handleCompareLatest}
+                      disabled={doc.layers.filter((l) => l.kind === 'image').length < 2 && lastSavedIds.length === 0}
+                      className="inline-flex items-center gap-1.5 h-9 px-3 text-[12px] font-medium text-[#0F1419] bg-[#FFFFFF] hover:bg-[#F5F6F8] border border-[#DFE3E8] rounded-md whitespace-nowrap cursor-pointer disabled:opacity-40"
+                    >
+                      <Scale className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Сравнить</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => void handleExportMaster3000()}
+                    disabled={isExporting || doc.layers.length === 0}
+                    className="inline-flex items-center gap-1.5 h-9 px-3 text-[12px] font-medium text-[#0F1419] bg-[#F5F6F8] hover:bg-[#EFF1F4] border border-[#DFE3E8] rounded-md whitespace-nowrap cursor-pointer disabled:opacity-45"
+                  >
+                    {isExporting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>3000px</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="fusion-save-btn"
+                    onClick={() => void handleSaveManualToProject()}
+                    disabled={isSaving || doc.layers.length === 0}
+                    className="inline-flex items-center gap-1.5 h-9 px-4 text-[12px] font-medium text-white bg-[#0F1419] hover:bg-[#1F2937] rounded-md whitespace-nowrap cursor-pointer disabled:opacity-45"
+                  >
+                    {isSaving ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <BookmarkPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>Сохранить в проект</span>
+                  </button>
+                </div>
+              </div>
+
+              {previewThumbUrl && (
+                <div className="pt-2 border-t border-[#DFE3E8]">
+                  <StreamingPreview
+                    src={previewThumbUrl}
+                    alt={metadata.releaseTitle || 'Превью Fusion Studio'}
+                    metadata={metadata}
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Right: 3-Tab Multi-Layer Inspector */}
+            <aside className="bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg overflow-hidden">
+              <div
+                role="tablist"
+                aria-label="Инспектор Fusion Studio"
+                className="grid grid-cols-3 border-b border-[#DFE3E8]"
+              >
+                {(
+                  [
+                    {
+                      id: 'layers',
+                      label: `Слои (${doc.layers.length}/${MAX_FUSION_LAYERS})`,
+                    },
+                    { id: 'layer', label: 'Свойства' },
+                    { id: 'master', label: 'Мастер' },
+                  ] as const
+                ).map((t) => {
+                  const active = inspectorTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      role="tab"
+                      data-testid={`fusion-tab-${t.id}`}
+                      aria-selected={active}
+                      onClick={() => setInspectorTab(t.id)}
+                      className={`relative py-2.5 text-[12px] font-medium whitespace-nowrap cursor-pointer tabular-nums ${
+                        active
+                          ? 'text-[#0F1419] bg-[#F5F6F8]/60'
+                          : 'text-[#536471] hover:text-[#0F1419]'
+                      }`}
+                    >
+                      {t.label}
+                      {active && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute inset-x-0 bottom-0 h-[2px] bg-[#0F1419]"
                         />
-                      </div>
-                      <div className="py-0.5 text-[10px] font-mono tabular-nums text-[#536471] group-hover:text-[#0F1419]">
-                        {step.label}
-                      </div>
+                      )}
                     </button>
                   );
                 })}
               </div>
-            </div>
-          )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleExport}
-              disabled={isExporting}
-              className="inline-flex items-center gap-2 h-10 px-4 bg-[#0F1419] hover:bg-[#1F2937] disabled:opacity-60 text-white text-[13px] font-medium rounded-md whitespace-nowrap cursor-pointer"
-            >
-              {isExporting ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Download className="w-4 h-4" aria-hidden="true" />
+              {/* TAB 1: Layers Stack + Add Image + Add Texture */}
+              {inspectorTab === 'layers' && (
+                <div className="p-4 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <span
+                      data-testid="fusion-layer-count"
+                      className="text-[12px] font-semibold text-[#0F1419] tabular-nums"
+                    >
+                      Стек слоёв · {doc.layers.length} из {MAX_FUSION_LAYERS}
+                    </span>
+                    <span className="text-[11px] text-[#536471]">
+                      Сверху вниз
+                    </span>
+                  </div>
+
+                  {/* Layer list (topmost rendered first) */}
+                  <ul className="space-y-1.5">
+                    {visibleLayersDesc.map((layer) => {
+                      const realIdx = doc.layers.findIndex((l) => l.id === layer.id);
+                      const isTop = realIdx === doc.layers.length - 1;
+                      const isBottom = realIdx === 0;
+                      const isActive = activeLayer?.id === layer.id;
+                      const cov = layer.coverId
+                        ? coverMap.get(layer.coverId)
+                        : undefined;
+                      const hasMask =
+                        layer.maskPreset !== 'none' ||
+                        Boolean(layer.brushMaskDataUrl);
+
+                      return (
+                        <li
+                          key={layer.id}
+                          data-testid="fusion-layer-row"
+                          className={`flex items-center gap-1.5 p-1.5 rounded-md border ${
+                            isActive
+                              ? 'bg-[#F5F6F8] border-[#0F1419]'
+                              : 'border-[#DFE3E8]/70 hover:bg-[#F5F6F8]/60'
+                          } ${layer.visible ? '' : 'opacity-55'}`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setActiveLayerId(layer.id)}
+                            onDoubleClick={() => {
+                              setActiveLayerId(layer.id);
+                              setInspectorTab('layer');
+                            }}
+                            className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
+                          >
+                            <div className="w-9 h-9 rounded-[4px] overflow-hidden shrink-0 bg-[#14171C] border border-[#DFE3E8]">
+                              {layer.kind === 'texture' && layer.textureId ? (
+                                <div
+                                  className={`w-full h-full ${
+                                    TEXTURE_SWATCH_CLASSES[layer.textureId]
+                                  }`}
+                                />
+                              ) : cov ? (
+                                <SafeImage
+                                  src={cov.src}
+                                  alt={layer.name}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : null}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[12px] font-medium text-[#0F1419] truncate">
+                                {layer.name}
+                              </div>
+                              <div className="text-[10px] text-[#536471] font-mono tabular-nums truncate">
+                                {layer.blendMode === 'source-over'
+                                  ? 'normal'
+                                  : layer.blendMode}{' '}
+                                · {layer.opacity}%{hasMask ? ' · маска' : ''}
+                              </div>
+                            </div>
+                          </button>
+
+                          <div className="flex items-center shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveLayerId(layer.id);
+                                setInspectorTab('layer');
+                              }}
+                              title="Настроить слой"
+                              aria-label={`Настроить слой ${layer.name}`}
+                              className="p-1 text-[#536471] hover:text-[#1D4ED8] cursor-pointer"
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                docHistory.set((prev) =>
+                                  updateLayerInDoc(prev, layer.id, {
+                                    visible: !layer.visible,
+                                  })
+                                )
+                              }
+                              title={layer.visible ? 'Скрыть слой' : 'Показать слой'}
+                              aria-label={
+                                layer.visible
+                                  ? `Скрыть ${layer.name}`
+                                  : `Показать ${layer.name}`
+                              }
+                              className="p-1 text-[#536471] hover:text-[#0F1419] cursor-pointer"
+                            >
+                              {layer.visible ? (
+                                <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                              ) : (
+                                <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleMoveLayer(layer.id, 'up')}
+                              disabled={isTop}
+                              title="Поднять выше"
+                              aria-label={`Поднять слой ${layer.name}`}
+                              className="p-0.5 text-[#536471] hover:text-[#0F1419] disabled:opacity-25 cursor-pointer"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleMoveLayer(layer.id, 'down')}
+                              disabled={isBottom}
+                              title="Опустить ниже"
+                              aria-label={`Опустить слой ${layer.name}`}
+                              className="p-0.5 text-[#536471] hover:text-[#0F1419] disabled:opacity-25 cursor-pointer"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDuplicateLayer(layer.id)}
+                              disabled={doc.layers.length >= MAX_FUSION_LAYERS}
+                              title="Дублировать слой"
+                              aria-label={`Дублировать ${layer.name}`}
+                              className="p-1 text-[#536471] hover:text-[#0F1419] disabled:opacity-25 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveLayer(layer.id)}
+                              disabled={doc.layers.length <= 1}
+                              title="Удалить слой"
+                              aria-label={`Удалить слой ${layer.name}`}
+                              className="p-1 text-[#536471] hover:text-[#DC2626] disabled:opacity-25 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+
+                  {/* Quick inline opacity & blend for selected layer */}
+                  {activeLayer && (
+                    <div className="pt-3 border-t border-[#DFE3E8] space-y-2.5">
+                      <div className="grid grid-cols-[1fr_auto] gap-2 items-center">
+                        <select
+                          aria-label="Режим наложения активного слоя"
+                          value={activeLayer.blendMode}
+                          onChange={(e) =>
+                            handleUpdateActiveLayer({
+                              blendMode: e.target.value as FusionBlendMode,
+                            })
+                          }
+                          className="h-8 px-2 text-[12px] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md text-[#0F1419] cursor-pointer"
+                        >
+                          {FUSION_BLEND_MODES.map((bm) => (
+                            <option key={bm.id} value={bm.id}>
+                              {bm.label}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateActiveLayer({ locked: !activeLayer.locked })
+                          }
+                          title={
+                            activeLayer.locked
+                              ? 'Разблокировать слой'
+                              : 'Заблокировать слой'
+                          }
+                          className={`h-8 w-8 inline-flex items-center justify-center rounded-md border cursor-pointer ${
+                            activeLayer.locked
+                              ? 'bg-[#0F1419] text-white border-[#0F1419]'
+                              : 'bg-[#F5F6F8] text-[#536471] border-[#DFE3E8] hover:text-[#0F1419]'
+                          }`}
+                        >
+                          {activeLayer.locked ? (
+                            <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <Unlock className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                      <SliderRow
+                        label="Прозрачность слоя"
+                        valueText={`${activeLayer.opacity}%`}
+                        min={0}
+                        max={100}
+                        value={activeLayer.opacity}
+                        onChange={(v) => handleUpdateActiveLayer({ opacity: v })}
+                        testId="fusion-layer-opacity"
+                      />
+                    </div>
+                  )}
+
+                  {/* Add Image Layer Picker */}
+                  <div className="pt-3 border-t border-[#DFE3E8] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-semibold text-[#0F1419]">
+                        Добавить изображение
+                      </span>
+                      <div className="inline-flex p-0.5 bg-[#F5F6F8] border border-[#DFE3E8] rounded">
+                        <button
+                          type="button"
+                          onClick={() => setPickerScope('project')}
+                          className={`h-5 px-2 text-[10px] font-medium rounded cursor-pointer ${
+                            pickerScope === 'project'
+                              ? 'bg-[#0F1419] text-white'
+                              : 'text-[#536471]'
+                          }`}
+                        >
+                          Проект ({covers.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPickerScope('all')}
+                          className={`h-5 px-2 text-[10px] font-medium rounded cursor-pointer ${
+                            pickerScope === 'all'
+                              ? 'bg-[#0F1419] text-white'
+                              : 'text-[#536471]'
+                          }`}
+                        >
+                          Все ({sharedPool.length})
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5 max-h-[176px] overflow-y-auto pr-0.5">
+                      {pickerCovers.map((cov) => (
+                        <button
+                          key={cov.id}
+                          type="button"
+                          data-testid={`fusion-add-image-${cov.id}`}
+                          disabled={doc.layers.length >= MAX_FUSION_LAYERS}
+                          onClick={() => handleAddImageLayer(cov)}
+                          title={`Добавить «${cov.name}» как новый слой`}
+                          className="group relative aspect-square rounded overflow-hidden border border-[#DFE3E8] hover:border-[#1D4ED8] bg-[#14171C] cursor-pointer disabled:opacity-35"
+                        >
+                          <SafeImage
+                            src={cov.src}
+                            alt={cov.name}
+                            className="w-full h-full object-cover"
+                          />
+                          <span className="absolute inset-0 bg-[#0F1419]/0 group-hover:bg-[#0F1419]/40 flex items-center justify-center transition-colors">
+                            <Plus
+                              className="w-4 h-4 text-white opacity-0 group-hover:opacity-100"
+                              aria-hidden="true"
+                            />
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Add Procedural Texture Layer */}
+                  <div className="pt-3 border-t border-[#DFE3E8] space-y-2">
+                    <span className="block text-[12px] font-semibold text-[#0F1419]">
+                      Добавить текстурный слой
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {FUSION_TEXTURE_PRESETS.map((tex) => (
+                        <button
+                          key={tex.id}
+                          type="button"
+                          data-testid={`fusion-add-tex-${tex.id}`}
+                          disabled={doc.layers.length >= MAX_FUSION_LAYERS}
+                          onClick={() => handleAddTextureLayer(tex.id)}
+                          title={tex.hint}
+                          className="flex items-center gap-2 h-8 px-2 text-left text-[11px] font-medium text-[#0F1419] bg-[#F5F6F8] hover:bg-[#EFF1F4] border border-[#DFE3E8] rounded cursor-pointer disabled:opacity-35"
+                        >
+                          <span
+                            className={`w-3.5 h-3.5 rounded-sm shrink-0 ${
+                              TEXTURE_SWATCH_CLASSES[tex.id]
+                            }`}
+                          />
+                          <span className="truncate">{tex.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
               )}
-              <span>
-                {isExporting
-                  ? 'Рендер 3000px…'
-                  : `Экспорт 3000×3000 ${exportFormat.toUpperCase()}`}
-              </span>
-            </button>
 
-            <div className="inline-flex rounded-md border border-[#DFE3E8] overflow-hidden bg-[#FFFFFF]">
-              {(['jpeg', 'png'] as const).map((fmt) => (
-                <button
-                  key={fmt}
-                  type="button"
-                  aria-pressed={exportFormat === fmt}
-                  onClick={() => setExportFormat(fmt)}
-                  className={`h-10 px-2 text-[11px] font-mono uppercase cursor-pointer ${
-                    exportFormat === fmt
-                      ? 'bg-[#EFF1F4] text-[#0F1419] font-semibold'
-                      : 'text-[#536471] hover:text-[#0F1419]'
-                  }`}
-                >
-                  {fmt === 'jpeg' ? 'JPG' : 'PNG'}
-                </button>
-              ))}
-            </div>
+              {/* TAB 2: Detailed Active Layer Properties */}
+              {inspectorTab === 'layer' && activeLayer && (
+                <div className="p-4 space-y-4 max-h-[980px] overflow-y-auto">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#DFE3E8]">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-[#0F1419] truncate">
+                        {activeLayer.name}
+                      </div>
+                      <div className="text-[11px] text-[#536471]">
+                        {activeLayer.kind === 'texture'
+                          ? 'Процедурная текстура'
+                          : 'Растровый слой'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateActiveLayer({
+                          offsetX: 0,
+                          offsetY: 0,
+                          scale: 100,
+                          rotate: 0,
+                          flipH: false,
+                          flipV: false,
+                          cropTop: 0,
+                          cropRight: 0,
+                          cropBottom: 0,
+                          cropLeft: 0,
+                          blur: 0,
+                          brightness: 100,
+                          contrast: 100,
+                          saturation: 100,
+                          hue: 0,
+                          warmth: 0,
+                        })
+                      }
+                      className="text-[11px] text-[#536471] hover:text-[#0F1419] whitespace-nowrap cursor-pointer"
+                    >
+                      Сбросить слой
+                    </button>
+                  </div>
 
-            <button
-              type="button"
-              onClick={handleSave}
-              disabled={isSaving}
-              className="inline-flex items-center gap-2 h-10 px-4 bg-[#FFFFFF] hover:bg-[#EFF1F4] disabled:opacity-60 text-[#0F1419] border border-[#DFE3E8] text-[13px] font-medium rounded-md whitespace-nowrap cursor-pointer"
-            >
-              <BookmarkPlus className="w-4 h-4" aria-hidden="true" />
-              <span>{isSaving ? 'Сохранение…' : 'Сохранить гибрид'}</span>
-            </button>
-          </div>
-
-          {config.aiNote && (
-            <p className="text-[13px] text-[#536471] leading-relaxed">
-              <strong className="font-semibold text-[#0F1419]">Совет ИИ:</strong>{' '}
-              {config.aiNote}
-            </p>
-          )}
-
-          {previewUrl && (
-            <StreamingPreview
-              src={previewUrl}
-              alt="Превью гибрида"
-              metadata={metadata}
-            />
-          )}
-        </div>
-
-        {/* Right: Source Pickers & Compositor Controls */}
-        <div className="bg-[#FFFFFF] border border-[#DFE3E8] rounded-lg p-5 sm:p-6 space-y-6">
-          {/* Source Layer Selection */}
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-[14px] font-semibold text-[#0F1419]">
-                Исходные изображения
-              </h2>
-              <button
-                type="button"
-                onClick={onTriggerUpload}
-                className="text-[12px] font-medium text-[#1D4ED8] hover:text-[#1E40AF] cursor-pointer whitespace-nowrap"
-              >
-                + Загрузить своё
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {/* Layer A */}
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="hybrid-layer-a"
-                  className="text-[12px] font-medium text-[#536471] block"
-                >
-                  Слой A (основа)
-                </label>
-                <div className="flex items-center gap-2">
-                  <div className="w-10 h-10 rounded-[4px] overflow-hidden shrink-0 bg-[#14171C]">
-                    <SafeImage
-                      src={primary.src}
-                      alt={primary.name}
-                      className="w-full h-full object-cover"
+                  {/* Blend & Opacity */}
+                  <div className="space-y-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#536471] mb-1">
+                        Режим наложения
+                      </label>
+                      <select
+                        value={activeLayer.blendMode}
+                        onChange={(e) =>
+                          handleUpdateActiveLayer({
+                            blendMode: e.target.value as FusionBlendMode,
+                          })
+                        }
+                        className="w-full h-8 px-2 text-[12px] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md text-[#0F1419] cursor-pointer"
+                      >
+                        {FUSION_BLEND_MODES.map((bm) => (
+                          <option key={bm.id} value={bm.id}>
+                            {bm.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <SliderRow
+                      label="Прозрачность"
+                      valueText={`${activeLayer.opacity}%`}
+                      min={0}
+                      max={100}
+                      value={activeLayer.opacity}
+                      onChange={(v) => handleUpdateActiveLayer({ opacity: v })}
                     />
                   </div>
-                  <select
-                    id="hybrid-layer-a"
-                    value={primary.id}
-                    onChange={(e) =>
-                      setConfig((prev) => ({ ...prev, primaryId: e.target.value }))
-                    }
-                    className="flex-1 min-w-0 h-10 px-2.5 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md cursor-pointer"
-                  >
-                    {covers.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
 
-              {/* Layer B */}
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="hybrid-layer-b"
-                  className="text-[12px] font-medium text-[#536471] block"
-                >
-                  Слой B (наложение)
-                </label>
-                <div className="flex items-center gap-2">
-                  <div className="w-10 h-10 rounded-[4px] overflow-hidden shrink-0 bg-[#14171C]">
-                    <SafeImage
-                      src={secondary.src}
-                      alt={secondary.name}
-                      className="w-full h-full object-cover"
+                  {/* Transform */}
+                  <div className="pt-3 border-t border-[#DFE3E8] space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12px] font-semibold text-[#0F1419]">
+                        Трансформация
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateActiveLayer({ flipH: !activeLayer.flipH })
+                          }
+                          title="Отразить по горизонтали"
+                          className={`h-7 w-7 inline-flex items-center justify-center rounded border cursor-pointer ${
+                            activeLayer.flipH
+                              ? 'bg-[#0F1419] text-white border-[#0F1419]'
+                              : 'bg-[#F5F6F8] text-[#536471] border-[#DFE3E8]'
+                          }`}
+                        >
+                          <FlipHorizontal2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateActiveLayer({ flipV: !activeLayer.flipV })
+                          }
+                          title="Отразить по вертикали"
+                          className={`h-7 w-7 inline-flex items-center justify-center rounded border cursor-pointer ${
+                            activeLayer.flipV
+                              ? 'bg-[#0F1419] text-white border-[#0F1419]'
+                              : 'bg-[#F5F6F8] text-[#536471] border-[#DFE3E8]'
+                          }`}
+                        >
+                          <FlipVertical2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                    <SliderRow
+                      label="Масштаб"
+                      valueText={`${activeLayer.scale}%`}
+                      min={20}
+                      max={300}
+                      value={activeLayer.scale}
+                      onChange={(v) => handleUpdateActiveLayer({ scale: v })}
+                    />
+                    <div className="grid grid-cols-2 gap-3">
+                      <SliderRow
+                        label="Сдвиг X"
+                        valueText={`${activeLayer.offsetX}%`}
+                        min={-100}
+                        max={100}
+                        value={activeLayer.offsetX}
+                        onChange={(v) => handleUpdateActiveLayer({ offsetX: v })}
+                      />
+                      <SliderRow
+                        label="Сдвиг Y"
+                        valueText={`${activeLayer.offsetY}%`}
+                        min={-100}
+                        max={100}
+                        value={activeLayer.offsetY}
+                        onChange={(v) => handleUpdateActiveLayer({ offsetY: v })}
+                      />
+                    </div>
+                    <SliderRow
+                      label="Поворот"
+                      valueText={`${activeLayer.rotate}°`}
+                      min={-180}
+                      max={180}
+                      value={activeLayer.rotate}
+                      onChange={(v) => handleUpdateActiveLayer({ rotate: v })}
                     />
                   </div>
-                  <select
-                    id="hybrid-layer-b"
-                    value={secondary.id}
-                    onChange={(e) =>
-                      setConfig((prev) => ({
-                        ...prev,
-                        secondaryId: e.target.value,
-                      }))
-                    }
-                    className="flex-1 min-w-0 h-10 px-2.5 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md cursor-pointer"
-                  >
-                    {covers.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
 
-              {/* Layer C Accent */}
-              <div className="sm:col-span-2 flex flex-col sm:flex-row sm:items-center gap-2">
-                <label
-                  htmlFor="hybrid-layer-c"
-                  className="text-[12px] font-medium text-[#536471] whitespace-nowrap shrink-0"
-                >
-                  Слой C (текстура, опционально)
-                </label>
-                <select
-                  id="hybrid-layer-c"
-                  value={accent?.id ?? ''}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      accentId: e.target.value || null,
-                    }))
-                  }
-                  className="flex-1 h-9 px-2.5 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md cursor-pointer"
-                >
-                  <option value="">Не использовать</option>
-                  {covers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Free AI hybrid suggestion */}
-            <div className="flex flex-col sm:flex-row gap-2 pt-1">
-              <input
-                type="text"
-                aria-label="Пожелание к гибридной обложке"
-                value={goal}
-                onChange={(e) => setGoal(e.target.value)}
-                placeholder="Опишите, какое настроение нужно от гибрида"
-                className="flex-1 h-9 px-3 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md focus:bg-white"
-              />
-              <button
-                type="button"
-                onClick={handleAiRecipe}
-                disabled={isAiLoading}
-                className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 text-white text-[12px] font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {isAiLoading ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
-                )}
-                <span>{isAiLoading ? 'Анализ…' : 'ИИ-рецепт (бесплатно)'}</span>
-              </button>
-            </div>
-            {aiError && (
-              <p role="alert" className="text-[12px] text-[#DC2626]">
-                {aiError}
-              </p>
-            )}
-          </div>
-
-          {/* Layout selector */}
-          <div className="pt-5 border-t border-[#DFE3E8] space-y-3">
-            <h2 className="text-[13px] font-semibold text-[#0F1419]">
-              Схема объединения
-            </h2>
-            <div className="flex flex-wrap gap-1 p-1 bg-[#F5F6F8] rounded-md">
-              {LAYOUT_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() =>
-                    setConfig((prev) => ({ ...prev, layout: opt.id }))
-                  }
-                  className={`px-2.5 py-1.5 text-[12px] font-medium rounded-[4px] whitespace-nowrap cursor-pointer ${
-                    config.layout === opt.id
-                      ? 'bg-[#FFFFFF] text-[#0F1419] shadow-xs'
-                      : 'text-[#536471] hover:text-[#0F1419]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            {config.layout === 'double-exposure' && (
-              <div className="pt-1">
-                <label
-                  htmlFor="hybrid-blend-mode"
-                  className="block text-[12px] text-[#536471] mb-1"
-                >
-                  Режим наложения
-                </label>
-                <select
-                  id="hybrid-blend-mode"
-                  value={config.blendMode}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      blendMode: e.target.value as SafeBlendMode,
-                    }))
-                  }
-                  className="w-full h-9 px-2.5 text-[13px] text-[#0F1419] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md cursor-pointer"
-                >
-                  {BLEND_OPTIONS.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <label className="inline-flex items-center gap-2 text-[12px] text-[#536471] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(config.invertMask)}
-                  onChange={(e) =>
-                    setConfig((prev) => ({ ...prev, invertMask: e.target.checked }))
-                  }
-                  className="rounded border-[#DFE3E8]"
-                />
-                <span>Инвертировать маску / порядок</span>
-              </label>
-
-              {config.layout === 'brush-mask' && (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    aria-pressed={brushMode === 'paint'}
-                    onClick={() => setBrushMode('paint')}
-                    className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium rounded border cursor-pointer ${
-                      brushMode === 'paint'
-                        ? 'bg-[#0F1419] text-white border-[#0F1419]'
-                        : 'bg-[#FFFFFF] text-[#0F1419] border-[#DFE3E8]'
-                    }`}
-                  >
-                    <Paintbrush className="w-3 h-3" aria-hidden="true" />
-                    <span>Проявить B</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={brushMode === 'erase'}
-                    onClick={() => setBrushMode('erase')}
-                    className={`inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium rounded border cursor-pointer ${
-                      brushMode === 'erase'
-                        ? 'bg-[#0F1419] text-white border-[#0F1419]'
-                        : 'bg-[#FFFFFF] text-[#0F1419] border-[#DFE3E8]'
-                    }`}
-                  >
-                    <Eraser className="w-3 h-3" aria-hidden="true" />
-                    <span>Стереть</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleClearMask}
-                    aria-label="Очистить нарисованную маску"
-                    className="inline-flex items-center gap-1 h-7 px-2 text-[11px] text-[#536471] hover:text-[#DC2626] border border-[#DFE3E8] rounded cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                    <span>Сброс</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {config.layout === 'brush-mask' && (
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[12px] text-[#536471] tabular-nums">
-                  <span>Размер кисти-маски</span>
-                  <span className="font-mono">{brushSize}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={4}
-                  max={32}
-                  value={brushSize}
-                  onChange={(e) => setBrushSize(Number(e.target.value))}
-                  className="w-full"
-                />
-              </label>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[12px] text-[#536471] tabular-nums">
-                  <span>
-                    {config.layout === 'color-transfer'
-                      ? 'Сила текстуры B'
-                      : 'Вес структуры (A ↔ B)'}
-                  </span>
-                  <span className="font-mono">{config.balance}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={config.balance}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      balance: Number(e.target.value),
-                    }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[12px] text-[#536471] tabular-nums">
-                  <span>Вес палитры / цвета B</span>
-                  <span className="font-mono">{config.colorWeight ?? 0}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={config.colorWeight ?? 0}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      colorWeight: Number(e.target.value),
-                    }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              {config.layout !== 'double-exposure' && config.layout !== 'grid-quad' && (
-                <label className="block space-y-1">
-                  <div className="flex justify-between text-[12px] text-[#536471] tabular-nums">
-                    <span>Мягкость перехода</span>
-                    <span className="font-mono">{config.feather}%</span>
+                  {/* Mask preset + brush mask status */}
+                  <div className="pt-3 border-t border-[#DFE3E8] space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12px] font-semibold text-[#0F1419]">
+                        Маска слоя
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setTool('brush-hide')}
+                        className="text-[11px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                      >
+                        Рисовать кистью
+                      </button>
+                    </div>
+                    <select
+                      data-testid="fusion-mask-preset-select"
+                      value={activeLayer.maskPreset}
+                      onChange={(e) =>
+                        handleUpdateActiveLayer({
+                          maskPreset: e.target.value as FusionMaskPreset,
+                        })
+                      }
+                      className="w-full h-8 px-2 text-[12px] bg-[#F5F6F8] border border-[#DFE3E8] rounded-md text-[#0F1419] cursor-pointer"
+                    >
+                      {FUSION_MASK_PRESETS.map((mp) => (
+                        <option key={mp.id} value={mp.id}>
+                          {mp.label}
+                        </option>
+                      ))}
+                    </select>
+                    {activeLayer.maskPreset !== 'none' && (
+                      <>
+                        <SliderRow
+                          label="Граница маски"
+                          valueText={`${activeLayer.maskPosition}%`}
+                          min={10}
+                          max={90}
+                          value={activeLayer.maskPosition}
+                          onChange={(v) =>
+                            handleUpdateActiveLayer({ maskPosition: v })
+                          }
+                        />
+                        <SliderRow
+                          label="Растушёвка"
+                          valueText={`${activeLayer.maskFeather}%`}
+                          min={0}
+                          max={100}
+                          value={activeLayer.maskFeather}
+                          onChange={(v) =>
+                            handleUpdateActiveLayer({ maskFeather: v })
+                          }
+                        />
+                        {activeLayer.maskPreset === 'diagonal' && (
+                          <SliderRow
+                            label="Угол диагонали"
+                            valueText={`${activeLayer.maskAngle}°`}
+                            min={-180}
+                            max={180}
+                            value={activeLayer.maskAngle}
+                            onChange={(v) =>
+                              handleUpdateActiveLayer({ maskAngle: v })
+                            }
+                          />
+                        )}
+                        <label className="inline-flex items-center gap-2 text-[12px] text-[#0F1419] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={activeLayer.maskInvert}
+                            onChange={(e) =>
+                              handleUpdateActiveLayer({
+                                maskInvert: e.target.checked,
+                              })
+                            }
+                            className="accent-[#1D4ED8]"
+                          />
+                          <span>Инвертировать пресет-маску</span>
+                        </label>
+                      </>
+                    )}
+                    {activeLayer.brushMaskDataUrl && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#536471] pt-1">
+                        <span>Активна ручная кисть-маска</span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleInvertBrushMask()}
+                            className="text-[#1D4ED8] hover:underline cursor-pointer"
+                          >
+                            Инверт.
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleClearBrushMask}
+                            className="text-[#DC2626] hover:underline cursor-pointer"
+                          >
+                            Очистить
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={config.feather}
-                    onChange={(e) =>
-                      setConfig((prev) => ({
-                        ...prev,
-                        feather: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full"
-                  />
-                </label>
-              )}
 
-              {config.layout === 'diagonal-split' && (
-                <label className="block space-y-1">
-                  <div className="flex justify-between text-[12px] text-[#536471] tabular-nums">
-                    <span>Угол разреза</span>
-                    <span className="font-mono">{config.splitAngle}°</span>
+                  {/* Layer Crop */}
+                  <div className="pt-3 border-t border-[#DFE3E8] space-y-2.5">
+                    <span className="block text-[12px] font-semibold text-[#0F1419]">
+                      Обрезка краёв слоя (Crop)
+                    </span>
+                    <div className="grid grid-cols-2 gap-3">
+                      <SliderRow
+                        label="Сверху"
+                        valueText={`${activeLayer.cropTop}%`}
+                        min={0}
+                        max={45}
+                        value={activeLayer.cropTop}
+                        onChange={(v) => handleUpdateActiveLayer({ cropTop: v })}
+                      />
+                      <SliderRow
+                        label="Снизу"
+                        valueText={`${activeLayer.cropBottom}%`}
+                        min={0}
+                        max={45}
+                        value={activeLayer.cropBottom}
+                        onChange={(v) => handleUpdateActiveLayer({ cropBottom: v })}
+                      />
+                      <SliderRow
+                        label="Слева"
+                        valueText={`${activeLayer.cropLeft}%`}
+                        min={0}
+                        max={45}
+                        value={activeLayer.cropLeft}
+                        onChange={(v) => handleUpdateActiveLayer({ cropLeft: v })}
+                      />
+                      <SliderRow
+                        label="Справа"
+                        valueText={`${activeLayer.cropRight}%`}
+                        min={0}
+                        max={45}
+                        value={activeLayer.cropRight}
+                        onChange={(v) => handleUpdateActiveLayer({ cropRight: v })}
+                      />
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    min={-60}
-                    max={60}
-                    value={config.splitAngle}
-                    onChange={(e) =>
-                      setConfig((prev) => ({
-                        ...prev,
-                        splitAngle: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full"
-                  />
-                </label>
-              )}
 
-              {(config.layout === 'portal-circle' ||
-                config.layout === 'portal-arch') && (
-                <label className="block space-y-1">
-                  <div className="flex justify-between text-[12px] text-[#536471] tabular-nums">
-                    <span>Размер портала</span>
-                    <span className="font-mono">{config.portalSize}%</span>
+                  {/* Blur & Color Correction */}
+                  <div className="pt-3 border-t border-[#DFE3E8] space-y-2.5">
+                    <span className="block text-[12px] font-semibold text-[#0F1419]">
+                      Размытие и цветокоррекция
+                    </span>
+                    <SliderRow
+                      label="Размытие (Blur)"
+                      valueText={`${activeLayer.blur} px`}
+                      min={0}
+                      max={24}
+                      value={activeLayer.blur}
+                      onChange={(v) => handleUpdateActiveLayer({ blur: v })}
+                    />
+                    <SliderRow
+                      label="Яркость"
+                      valueText={`${activeLayer.brightness}%`}
+                      min={40}
+                      max={180}
+                      value={activeLayer.brightness}
+                      onChange={(v) => handleUpdateActiveLayer({ brightness: v })}
+                    />
+                    <SliderRow
+                      label="Контраст"
+                      valueText={`${activeLayer.contrast}%`}
+                      min={40}
+                      max={180}
+                      value={activeLayer.contrast}
+                      onChange={(v) => handleUpdateActiveLayer({ contrast: v })}
+                    />
+                    <SliderRow
+                      label="Насыщенность"
+                      valueText={`${activeLayer.saturation}%`}
+                      min={0}
+                      max={200}
+                      value={activeLayer.saturation}
+                      onChange={(v) => handleUpdateActiveLayer({ saturation: v })}
+                    />
+                    <SliderRow
+                      label="Оттенок (Hue)"
+                      valueText={`${activeLayer.hue}°`}
+                      min={-180}
+                      max={180}
+                      value={activeLayer.hue}
+                      onChange={(v) => handleUpdateActiveLayer({ hue: v })}
+                    />
+                    <SliderRow
+                      label="Температура"
+                      valueText={`${activeLayer.warmth > 0 ? '+' : ''}${activeLayer.warmth}`}
+                      min={-50}
+                      max={50}
+                      value={activeLayer.warmth}
+                      onChange={(v) => handleUpdateActiveLayer({ warmth: v })}
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={28}
-                    max={76}
-                    value={config.portalSize}
-                    onChange={(e) =>
-                      setConfig((prev) => ({
-                        ...prev,
-                        portalSize: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full"
-                  />
-                </label>
+                </div>
               )}
 
-              {accent && (
-                <label className="block space-y-1">
-                  <div className="flex justify-between text-[12px] text-[#536471] tabular-nums">
-                    <span>Плотность слоя C</span>
-                    <span className="font-mono">{config.accentOpacity}%</span>
+              {/* TAB 3: Master Grade, Typography & Saved Hybrid Recipes */}
+              {inspectorTab === 'master' && (
+                <div className="p-4 space-y-4 max-h-[980px] overflow-y-auto">
+                  <div className="space-y-3">
+                    <span className="block text-[12px] font-semibold text-[#0F1419]">
+                      Финальная обработка холста
+                    </span>
+                    <div className="flex items-center justify-between text-[12px]">
+                      <span className="text-[#536471]">Цвет подложки (без alpha)</span>
+                      <label className="inline-flex items-center gap-2 font-mono text-[11px] text-[#0F1419] cursor-pointer">
+                        <input
+                          type="color"
+                          value={doc.backgroundColor}
+                          onChange={(e) =>
+                            docHistory.set((prev) => ({
+                              ...prev,
+                              backgroundColor: e.target.value,
+                            }))
+                          }
+                          className="w-6 h-6 rounded border border-[#DFE3E8] cursor-pointer"
+                        />
+                        {doc.backgroundColor.toUpperCase()}
+                      </label>
+                    </div>
+                    <SliderRow
+                      label="Общий контраст"
+                      valueText={`${doc.masterContrast}%`}
+                      min={75}
+                      max={140}
+                      value={doc.masterContrast}
+                      onChange={(v) =>
+                        docHistory.set((prev) => ({ ...prev, masterContrast: v }))
+                      }
+                    />
+                    <SliderRow
+                      label="Общая насыщенность"
+                      valueText={`${doc.masterSaturation}%`}
+                      min={60}
+                      max={150}
+                      value={doc.masterSaturation}
+                      onChange={(v) =>
+                        docHistory.set((prev) => ({
+                          ...prev,
+                          masterSaturation: v,
+                        }))
+                      }
+                    />
+                    <SliderRow
+                      label="Зерно (anti-banding)"
+                      valueText={`${doc.masterGrain}%`}
+                      min={0}
+                      max={60}
+                      value={doc.masterGrain}
+                      onChange={(v) =>
+                        docHistory.set((prev) => ({ ...prev, masterGrain: v }))
+                      }
+                    />
+                    <SliderRow
+                      label="Виньетка"
+                      valueText={`${doc.masterVignette}%`}
+                      min={0}
+                      max={75}
+                      value={doc.masterVignette}
+                      onChange={(v) =>
+                        docHistory.set((prev) => ({ ...prev, masterVignette: v }))
+                      }
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={60}
-                    value={config.accentOpacity}
-                    onChange={(e) =>
-                      setConfig((prev) => ({
-                        ...prev,
-                        accentOpacity: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full"
-                  />
-                </label>
+
+                  {/* Safe Typography */}
+                  <div className="pt-3 border-t border-[#DFE3E8] space-y-3">
+                    <label className="flex items-center justify-between gap-2 text-[12px] font-semibold text-[#0F1419] cursor-pointer">
+                      <span>Наложить типографику релиза</span>
+                      <input
+                        type="checkbox"
+                        checked={doc.applyTypography}
+                        onChange={(e) =>
+                          docHistory.set((prev) => ({
+                            ...prev,
+                            applyTypography: e.target.checked,
+                          }))
+                        }
+                        className="accent-[#1D4ED8]"
+                      />
+                    </label>
+                    {doc.applyTypography && (
+                      <>
+                        <TypographyControls
+                          idPrefix="fusion"
+                          value={doc.typography}
+                          onChange={(patch) => {
+                            docHistory.set((prev) => ({
+                              ...prev,
+                              typography: cloneTypography({
+                                ...prev.typography,
+                                ...patch,
+                              }),
+                            }));
+                            onChangeProjectTypography?.(patch);
+                          }}
+                        />
+                      </>
+                    )}
+                  </div>
+
+                  {/* Saved Project Hybrid Recipes */}
+                  {hybridRecipes.length > 0 && (
+                    <div className="pt-3 border-t border-[#DFE3E8] space-y-2">
+                      <span className="block text-[12px] font-semibold text-[#0F1419] tabular-nums">
+                        Сохранённые рецепты проекта · {hybridRecipes.length}
+                      </span>
+                      <div className="space-y-1.5">
+                        {hybridRecipes.slice(0, 8).map((rec) => (
+                          <button
+                            key={rec.id}
+                            type="button"
+                            onClick={() => {
+                              const loaded = fusionDocFromHybridConfig(
+                                rec.config,
+                                sharedPool,
+                                projectTypography
+                              );
+                              docHistory.set(loaded);
+                              setActiveLayerId(
+                                loaded.layers[loaded.layers.length - 1]?.id ?? null
+                              );
+                              onNotify(`Рецепт «${rec.name}» восстановлен.`);
+                            }}
+                            className="w-full px-2.5 py-2 text-left bg-[#F5F6F8] hover:bg-[#EFF1F4] border border-[#DFE3E8] rounded-md cursor-pointer"
+                          >
+                            <div className="text-[12px] font-medium text-[#0F1419] truncate">
+                              {rec.name}
+                            </div>
+                            <div className="text-[10px] text-[#536471] font-mono tabular-nums">
+                              {rec.config.layout} · {rec.config.blendMode} ·{' '}
+                              {rec.config.balance}%
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
-            </div>
-
-            {/* Layer B position & scale for accurate collage/mask alignment */}
-            <div className="grid grid-cols-3 gap-3 pt-1">
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                  <span>Масштаб B</span>
-                  <span className="font-mono">{config.layerBScale ?? 100}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={80}
-                  max={160}
-                  value={config.layerBScale ?? 100}
-                  onChange={(e) =>
-                    setConfig((prev) => ({ ...prev, layerBScale: Number(e.target.value) }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                  <span>Сдвиг X</span>
-                  <span className="font-mono">{config.layerBOffsetX ?? 0}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={-30}
-                  max={30}
-                  value={config.layerBOffsetX ?? 0}
-                  onChange={(e) =>
-                    setConfig((prev) => ({ ...prev, layerBOffsetX: Number(e.target.value) }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                  <span>Сдвиг Y</span>
-                  <span className="font-mono">{config.layerBOffsetY ?? 0}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={-30}
-                  max={30}
-                  value={config.layerBOffsetY ?? 0}
-                  onChange={(e) =>
-                    setConfig((prev) => ({ ...prev, layerBOffsetY: Number(e.target.value) }))
-                  }
-                  className="w-full"
-                />
-              </label>
-            </div>
+            </aside>
           </div>
-
-          {/* Grading & texture */}
-          <div className="pt-5 border-t border-[#DFE3E8] space-y-3">
-            <h2 className="text-[13px] font-semibold text-[#0F1419]">
-              Тон и фактура
-            </h2>
-            <div className="grid grid-cols-2 xl:grid-cols-5 gap-3.5">
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                  <span>Контраст</span>
-                  <span className="font-mono">{config.contrast}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={75}
-                  max={145}
-                  value={config.contrast}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      contrast: Number(e.target.value),
-                    }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                  <span>Насыщ.</span>
-                  <span className="font-mono">{config.saturation}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={160}
-                  value={config.saturation}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      saturation: Number(e.target.value),
-                    }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                  <span>Зерно</span>
-                  <span className="font-mono">{config.grain}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={70}
-                  value={config.grain}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      grain: Number(e.target.value),
-                    }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                  <span>Виньетка</span>
-                  <span className="font-mono">{config.vignette}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={75}
-                  value={config.vignette}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      vignette: Number(e.target.value),
-                    }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-[#536471] tabular-nums">
-                  <span>RGB-сдвиг</span>
-                  <span className="font-mono">{config.chromaticShift}</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={10}
-                  value={config.chromaticShift}
-                  onChange={(e) =>
-                    setConfig((prev) => ({
-                      ...prev,
-                      chromaticShift: Number(e.target.value),
-                    }))
-                  }
-                  className="w-full"
-                />
-              </label>
-            </div>
-          </div>
-
-          {/* Safe typography overlay with full fine-tuning */}
-          <div className="pt-5 border-t border-[#DFE3E8] space-y-3">
-            <div className="flex items-baseline justify-between gap-2">
-              <h2 className="text-[13px] font-semibold text-[#0F1419]">
-                Наложение текста из формы
-              </h2>
-              <span className="text-[11px] text-[#536471] truncate">
-                {safeLines.artistLine || 'Артист'}
-                {safeLines.titleLine ? ` · ${safeLines.titleLine}` : ''}
-              </span>
-            </div>
-            <TypographyControls
-              idPrefix="hyb"
-              value={{
-                typographyPlacement: config.typographyPlacement,
-                includeArtist: config.includeArtist,
-                includeTitle: config.includeTitle,
-                textColor: config.textColor,
-                textScale: config.textScale,
-                textUppercase: config.textUppercase,
-                textFont: config.textFont,
-                textWeight: config.textWeight,
-                textBackdrop: config.textBackdrop,
-                textTrackingEm: config.textTrackingEm,
-              }}
-              onChange={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
-            />
-          </div>
-        </div>
-      </div>
+        </>
+      )}
     </div>
   );
 }

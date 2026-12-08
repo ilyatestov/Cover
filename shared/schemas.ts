@@ -173,6 +173,32 @@ export const tmpImageBodySchema = z.object({
   mimeType: mimeTypeSchema.default('image/jpeg'),
 });
 
+export const aiFusionRoleSchema = z.enum([
+  'composition',
+  'color-light',
+  'style-texture',
+  'subject',
+  'atmosphere',
+]);
+
+export const aiFusionPlanBodySchema = z.object({
+  images: z
+    .array(
+      z.object({
+        id: z.string().max(120).optional().default(''),
+        name: z.string().max(200).optional().default(''),
+        base64: imageBase64Schema,
+        mimeType: mimeTypeSchema.default('image/jpeg'),
+        weight: z.coerce.number().min(0).max(100).optional().default(50),
+        role: aiFusionRoleSchema.optional().default('composition'),
+      })
+    )
+    .min(2, 'Выберите минимум 2 изображения для AI Fusion анализа.')
+    .max(6, 'Максимум 6 изображений для AI Fusion.'),
+  goal: z.string().trim().max(500).optional().default(''),
+  metadata: releaseMetadataSchema,
+});
+
 export const blendImagesBodySchema = z.object({
   images: z
     .array(
@@ -181,14 +207,17 @@ export const blendImagesBodySchema = z.object({
         name: z.string().max(200).optional().default(''),
         base64: imageBase64Schema,
         mimeType: mimeTypeSchema.default('image/jpeg'),
+        weight: z.coerce.number().min(0).max(100).optional(),
+        role: aiFusionRoleSchema.optional(),
       })
     )
     .min(2, 'Выберите минимум 2 изображения для нейрослияния.')
-    .max(3, 'Максимум 3 изображения для нейрослияния (A, B и опционально C).'),
+    .max(6, 'Максимум 6 изображений для нейрослияния.'),
   balance: z.coerce.number().min(0).max(100).optional().default(50),
-  goal: z.string().trim().max(300).optional().default(''),
+  goal: z.string().trim().max(600).optional().default(''),
   mode: z.enum(['single', 'series']).optional().default('single'),
   transferMode: z.enum(['fuse', 'style', 'lighting', 'object']).optional().default('fuse'),
+  customPrompt: z.string().trim().max(900).optional().default(''),
 });
 
 export const cleanCoverBodySchema = z.object({

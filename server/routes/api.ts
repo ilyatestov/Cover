@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { Type } from '@google/genai';
 import {
+  aiFusionPlanBodySchema,
   analyzeCoverBodySchema,
   blendImagesBodySchema,
   cleanCoverBodySchema,
@@ -21,6 +22,7 @@ import type {
   AiComparisonItem,
   AiConceptExpansionItem,
   AiConceptExpansionResponse,
+  AiFusionPlanResponse,
   ConceptStyleId,
   HealthResponse,
   NeuralBlendResponse,
@@ -1008,6 +1010,128 @@ focalX и focalY: числа от 0.25 до 0.75.
    * Primary: configured Gemini image model (default gemini-2.5-flash-image).
    * Fallback: Pollinations img2img (model=kontext) via short-lived APP_URL tmp-image tokens.
    */
+  /**
+   * POST /api/ai-fusion-plan
+   * Real multimodal Gemini analysis of 2–6 weighted, role-assigned reference images.
+   * Strictly separated from Canvas overlay; returns HTTP 503 if GEMINI_API_KEY is unset.
+   */
+  router.post('/ai-fusion-plan', aiLimiter, async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY не задан на сервере. Для AI Fusion анализа требуется серверный ключ Gemini (Manual Fusion и Pixel Morph работают офлайн).',
+      });
+      return;
+    }
+
+    const parsed = aiFusionPlanBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    const { images, goal, metadata } = parsed.data;
+    const roleLabels: Record<string, string> = {
+      composition: 'композиция и ракурс',
+      subject: 'главный объект и силуэт',
+      'color-light': 'цвет, палитра и свет',
+      'style-texture': 'художественный стиль и фактура',
+      atmosphere: 'атмосфера и глубина',
+    };
+    const totalW = images.reduce((acc, im) => acc + Math.max(0, im.weight), 0) || 1;
+    const letters = 'ABCDEF';
+    const refLines = images
+      .map((im, idx) => {
+        const pct = Math.round((Math.max(0, im.weight) / totalW) * 100);
+        const rLabel = roleLabels[im.role] ?? 'общий референс';
+        return `- Изображение ${letters[idx] ?? idx + 1} («${im.name || `Реф ${idx + 1}`}»): вес ${pct}%, роль — ${rLabel}`;
+      })
+      .join('\n');
+
+    const prompt = `Ты — старший арт-директор музыкальных обложек (формат 1:1 full-bleed, без текста и рамок).
+Проанализируй ${images.length} приложенных референсных изображений с учётом их ролей и весов влияния:
+${refLines}
+
+Релиз: ${metadata.mainArtists || '(не указан)'} — ${metadata.releaseTitle || '(без названия)'}.
+Пожелание автора: ${goal || 'цельное, дорогое, бесшовное слияние без ощущения коллажа'}.
+
+Верни структурированный план AI Fusion:
+- summaryRu: 2–3 предложения, как объединятся референсы в единый художественный образ.
+- compositionPlan: конкретный план композиции, перспективы и расположения главного объекта.
+- lightingPlan: единый источник света, контраст, температура и глубина.
+- palette: ровно 4 HEX-цвета (#RRGGBB) от тёмного фона к светлому акценту.
+- unifiedPromptRu: готовый подробный промпт на русском для image-to-image слияния (строго без текста, букв, рамок, логотипов).
+- unifiedPromptEn: точный английский промпт для image-to-image генерации (strictly 1:1 full-bleed, no text, no letters, no borders, no logos, no collage seams).
+- warnings: 0–3 коротких предупреждения о возможных конфликтах (например, разная перспектива, конфликтующие цвета, риск муара или артефактов текста на исходнике).`;
+
+    const parts: GeminiContentPart[] = images.map((im) =>
+      sanitizeImagePart(im.base64, im.mimeType)
+    );
+    parts.push({ text: prompt });
+
+    try {
+      const { data, modelUsed } = await generateStructuredGemini<
+        Omit<AiFusionPlanResponse, 'modelUsed'>
+      >({
+        ai,
+        contents: { parts },
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summaryRu: { type: Type.STRING },
+            compositionPlan: { type: Type.STRING },
+            lightingPlan: { type: Type.STRING },
+            palette: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            unifiedPromptRu: { type: Type.STRING },
+            unifiedPromptEn: { type: Type.STRING },
+            warnings: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+          },
+          required: [
+            'summaryRu',
+            'compositionPlan',
+            'lightingPlan',
+            'palette',
+            'unifiedPromptRu',
+            'unifiedPromptEn',
+            'warnings',
+          ],
+        },
+      });
+
+      const rawPal = Array.isArray(data.palette) ? data.palette : [];
+      const palette: [string, string, string, string] = [
+        safeHex(rawPal[0], '#0E121A'),
+        safeHex(rawPal[1], '#243447'),
+        safeHex(rawPal[2], '#5A7FA3'),
+        safeHex(rawPal[3], '#EAEFF5'),
+      ];
+
+      const responsePayload: AiFusionPlanResponse = {
+        summaryRu: String(data.summaryRu ?? '').trim(),
+        compositionPlan: String(data.compositionPlan ?? '').trim(),
+        lightingPlan: String(data.lightingPlan ?? '').trim(),
+        palette,
+        unifiedPromptRu: String(data.unifiedPromptRu ?? '').trim(),
+        unifiedPromptEn: String(data.unifiedPromptEn ?? '').trim(),
+        warnings: Array.isArray(data.warnings)
+          ? data.warnings.map((w) => String(w)).filter(Boolean).slice(0, 4)
+          : [],
+        modelUsed,
+      };
+      res.json(responsePayload);
+    } catch (err) {
+      const mapped = mapGeminiError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
   router.post('/blend-images', imageGenLimiter, async (req: Request, res: Response) => {
     const parsed = blendImagesBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -1015,16 +1139,50 @@ focalX и focalY: числа от 0.25 до 0.75.
       return;
     }
 
-    const { images, balance, goal, mode, transferMode } = parsed.data;
+    const { images, balance, goal, mode, transferMode, customPrompt } = parsed.data;
     const balances = mode === 'series' ? [25, 50, 75] : [Math.round(balance)];
-    const hasThird = images.length === 3;
     const goalText = goal.trim();
+    const hasCustomWeights = images.some(
+      (im) => typeof im.weight === 'number' || typeof im.role === 'string'
+    );
+    const roleRu: Record<string, string> = {
+      composition: 'композиция и ракурс',
+      subject: 'главный объект и силуэт',
+      'color-light': 'цвет и освещение',
+      'style-texture': 'стиль и фактура',
+      atmosphere: 'атмосфера и фон',
+    };
 
     const buildRuBlendPrompt = (bWeight: number) => {
+      if (customPrompt.trim() && mode === 'single') {
+        return (
+          `${customPrompt.trim()} ` +
+          `Строго квадрат 1:1 full-bleed, цельная бесшовная работа без текста, букв, рамок, белых полей, логотипов и водяных знаков.`
+        );
+      }
+      if (hasCustomWeights && (images.length > 2 || mode === 'single')) {
+        const letters = 'ABCDEF';
+        const total =
+          images.reduce((acc, im) => acc + Math.max(0, im.weight ?? 50), 0) || 1;
+        const spec = images
+          .map((im, i) => {
+            const pct = Math.round((Math.max(0, im.weight ?? 50) / total) * 100);
+            const r = im.role ? roleRu[im.role] ?? im.role : 'визуальный вклад';
+            return `${letters[i] ?? i + 1} (${pct}% — ${r})`;
+          })
+          .join('; ');
+        const goalPart = goalText ? ` Пожелание автора: ${goalText}.` : '';
+        return (
+          `Объедини ${images.length} изображений в ОДНУ квадратную музыкальную обложку 1:1 full-bleed с весами влияния: ${spec}.${goalPart} ` +
+          `Сделай цельную бесшовную работу с единым светом и перспективой, без видимых швов коллажа. ` +
+          `Строго без текста, букв, рамок, белых полей, логотипов и водяных знаков.`
+        );
+      }
       const aWeight = 100 - bWeight;
-      const thirdPart = hasThird
-        ? ' Изображение C используй как деликатную вторичную фактуру и атмосферный акцент.'
-        : '';
+      const thirdPart =
+        images.length >= 3
+          ? ' Остальные изображения используй как деликатную вторичную фактуру и атмосферный акцент.'
+          : '';
       const goalPart = goalText ? ` Пожелание автора: ${goalText}.` : '';
       const transferDirective =
         transferMode === 'style'

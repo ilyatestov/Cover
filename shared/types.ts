@@ -667,6 +667,114 @@ export interface AiConceptExpansionResponse {
   modelUsed: string;
 }
 
+export type FusionBlendMode =
+  | 'source-over'
+  | 'screen'
+  | 'multiply'
+  | 'overlay'
+  | 'soft-light'
+  | 'hard-light'
+  | 'lighten'
+  | 'darken'
+  | 'difference'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'luminosity';
+
+export type FusionMaskPreset =
+  | 'none'
+  | 'linear-h'
+  | 'linear-v'
+  | 'diagonal'
+  | 'radial-in'
+  | 'radial-out';
+
+export type FusionTextureId =
+  | 'film-grain'
+  | 'dust-scratches'
+  | 'warm-leak'
+  | 'cool-prism'
+  | 'paper-fiber'
+  | 'halftone-dots';
+
+export interface FusionLayer {
+  id: string;
+  kind: 'image' | 'texture';
+  name: string;
+  coverId?: string;
+  textureId?: FusionTextureId;
+  visible: boolean;
+  locked: boolean;
+  opacity: number; // 0..100
+  blendMode: FusionBlendMode;
+  offsetX: number; // -100..100 (% of canvas)
+  offsetY: number; // -100..100 (% of canvas)
+  scale: number; // 20..300 (%)
+  rotate: number; // -180..180 (deg)
+  flipH: boolean;
+  flipV: boolean;
+  cropTop: number; // 0..45 (%)
+  cropRight: number; // 0..45 (%)
+  cropBottom: number; // 0..45 (%)
+  cropLeft: number; // 0..45 (%)
+  blur: number; // 0..24 (px at 1000px base)
+  brightness: number; // 40..180 (%)
+  contrast: number; // 40..180 (%)
+  saturation: number; // 0..200 (%)
+  hue: number; // -180..180 (deg)
+  warmth: number; // -50..50
+  maskPreset: FusionMaskPreset;
+  maskPosition: number; // 10..90 (%)
+  maskFeather: number; // 0..100 (%)
+  maskInvert: boolean;
+  maskAngle: number; // -180..180 (deg)
+  /** Optional 512x512 alpha mask PNG (white = visible, transparent = erased) */
+  brushMaskDataUrl?: string | null;
+}
+
+export interface FusionDocument {
+  layers: FusionLayer[];
+  backgroundColor: string;
+  masterContrast: number; // 75..140
+  masterSaturation: number; // 60..150
+  masterGrain: number; // 0..60
+  masterVignette: number; // 0..75
+  applyTypography: boolean;
+  typography: ProjectTypographySettings;
+}
+
+export type AiFusionRole =
+  | 'composition'
+  | 'color-light'
+  | 'style-texture'
+  | 'subject'
+  | 'atmosphere';
+
+export interface AiFusionReferenceWeight {
+  coverId: string;
+  weight: number; // 0..100 raw slider
+  role: AiFusionRole;
+}
+
+export interface AiFusionPlanResponse {
+  summaryRu: string;
+  compositionPlan: string;
+  lightingPlan: string;
+  palette: [string, string, string, string];
+  unifiedPromptRu: string;
+  unifiedPromptEn: string;
+  warnings: string[];
+  modelUsed: string;
+}
+
+export type PixelMorphStyle =
+  | 'crossfade'
+  | 'double-exposure'
+  | 'radial-wave'
+  | 'horizontal-wipe'
+  | 'diagonal-wipe'
+  | 'luma-dissolve';
+
 export interface HealthResponse {
   ok: boolean;
   model: string;

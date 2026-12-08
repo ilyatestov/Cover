@@ -198,7 +198,7 @@ export function LibraryView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 sm:flex-initial min-w-[200px]">
+          <div className="relative flex-1 sm:flex-initial min-w-[235px]">
             <Search
               className="w-3.5 h-3.5 text-[#536471] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
               aria-hidden="true"
@@ -207,7 +207,7 @@ export function LibraryView({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Поиск по имени, промпту, seed…"
+              placeholder="Имя, промпт или seed…"
               aria-label="Поиск в медиатеке"
               className="w-full h-9 pl-8 pr-3 text-[12px] bg-[#FFFFFF] border border-[#DFE3E8] rounded-md text-[#0F1419]"
             />

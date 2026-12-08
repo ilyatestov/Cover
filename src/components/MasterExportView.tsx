@@ -172,11 +172,13 @@ export function MasterExportView({
   const isWinner = activeCover.id === winnerId;
   const profileLabel =
     activeCover.metrics?.colorProfileName ??
-    (activeCover.metrics?.colorSpace === 'cmyk'
+    (activeCover.metrics?.colorSpace === 'CMYK'
       ? 'CMYK (требует конвертации)'
-      : activeCover.metrics?.colorSpace === 'grayscale'
-      ? 'Grayscale'
-      : 'RGB (неподтвержд. ICC)');
+      : activeCover.metrics?.colorSpace === 'RGB'
+      ? activeCover.metrics?.colorSpaceVerified
+        ? 'RGB (проверено)'
+        : 'RGB (неподтвержд. ICC)'
+      : 'Неизвестно');
 
   const handleAutoDetectBorder = async () => {
     setBusyKey('trim');
@@ -475,8 +477,10 @@ export function MasterExportView({
                   </h2>
                   <p className="text-[12px] text-[#536471] mt-1 tabular-nums">
                     {safeLines.artistLine || 'Артист не указан'}
-                    {safeLines.titleLine ? ` · ${safeLines.titleLine}` : ''} ·{' '}
-                    {formatBytes(activeCover.fileSizeBytes)}
+                    {safeLines.titleLine ? ` · ${safeLines.titleLine}` : ''}
+                    {activeCover.fileSizeBytes
+                      ? ` · ${formatBytes(activeCover.fileSizeBytes)}`
+                      : ''}
                   </p>
                 </div>
 
@@ -802,7 +806,7 @@ export function MasterExportView({
                         {preset.name}
                       </div>
                       <div className="text-[11px] text-[#536471] font-mono tabular-nums">
-                        {preset.width}×{preset.height} · {preset.aspectLabel}
+                        {preset.width}×{preset.height} · {preset.ratioLabel}
                       </div>
                     </div>
                     <button
